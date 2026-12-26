@@ -97,6 +97,10 @@ impl ServerSession {
     }
 
     /// Consumes bytes from the peer. An error is fatal to the connection.
+    ///
+    /// Returns early after [`ServerEvent::PublishRequested`], so that media read
+    /// along with the request is not dropped for want of an answer. The rest is
+    /// handled by the next call, which may pass no input.
     pub fn feed(&mut self, input: &[u8]) -> Result<Vec<ServerEvent>, SessionError> {
         if let State::Handshake(handshake) = &mut self.state {
             let step = handshake.feed(input)?;
@@ -114,6 +118,9 @@ impl ServerSession {
         let mut events = Vec::new();
         while let Some(msg) = self.link.next_message()? {
             self.handle(msg, &mut events)?;
+            if matches!(events.last(), Some(ServerEvent::PublishRequested { .. })) {
+                break;
+            }
         }
         self.link.acknowledge();
         Ok(events)
@@ -697,6 +704,25 @@ mod tests {
         client.send(publish("abc"));
         assert!(client.send(video(0, 3)).is_empty());
         assert!(client.send(audio(0)).is_empty());
+    }
+
+    #[test]
+    fn media_read_with_the_publish_waits_for_the_answer() {
+        let mut client = Client::connected();
+        let mut wire = client.wire(publish("abc"));
+        wire.extend(client.wire(video(0, 3)));
+        assert!(matches!(
+            client.session.feed(&wire).unwrap()[..],
+            [ServerEvent::PublishRequested { .. }]
+        ));
+        client.session.accept_publish();
+        assert_eq!(
+            client.session.feed(&[]).unwrap(),
+            [ServerEvent::Video {
+                timestamp: 0,
+                payload: Bytes::from_static(&[0x17; 3]),
+            }]
+        );
     }
 
     #[test]
