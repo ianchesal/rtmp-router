@@ -232,13 +232,23 @@ impl Connection {
             }
             // An error may have discarded events, an unpublish among them. It
             // closes the connection, which ends the publish in any case.
-            let events = self.session.feed(&buf[..n])?;
+            let mut events = self.session.feed(&buf[..n])?;
             let mut next = Next::Continue;
-            for event in events {
-                next = self.handle(event)?;
-                if matches!(next, Next::Close) {
+            loop {
+                let mut requested = false;
+                for event in events {
+                    requested |= matches!(event, ServerEvent::PublishRequested { .. });
+                    next = self.handle(event)?;
+                    if matches!(next, Next::Close) {
+                        break;
+                    }
+                }
+                if !requested || matches!(next, Next::Close) {
                     break;
                 }
+                // The session stopped at the request. Now that it is answered,
+                // handle what was read along with it.
+                events = self.session.feed(&[])?;
             }
             for chunk in self.session.drain_output() {
                 stream.write_all(&chunk).await.context("write failed")?;

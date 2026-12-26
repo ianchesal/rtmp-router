@@ -10,7 +10,7 @@ use common::*;
 use rtmp_core::amf0::{self, Amf0Value};
 use rtmp_core::chunk::ChunkEncoder;
 use rtmp_core::handshake::ClientHandshake;
-use rtmp_core::message::Message;
+use rtmp_core::message::{Command as RtmpCommand, Message};
 use rtmp_router::app::{self, StartOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -324,5 +324,67 @@ async fn disabled_destination_stays_disabled() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let status = status(router.api_addr).await;
     assert_eq!(status["destinations"][0]["state"], "disabled");
+    router.shutdown().await;
+}
+
+/// A publisher which does not wait to be told to start, and then goes quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn media_sent_along_with_the_publish_is_not_stranded() {
+    let router = start_null_router("", "").await;
+    let mut stream = TcpStream::connect(router.ingest_addr).await.unwrap();
+    let (mut handshake, c0c1) = ClientHandshake::start();
+    stream.write_all(&c0c1).await.unwrap();
+    let mut reply = vec![0; 1 + 1536 * 2];
+    stream.read_exact(&mut reply).await.unwrap();
+    let step = handshake.feed(&reply).unwrap();
+    stream.write_all(&step.send).await.unwrap();
+
+    let command = |name: &str, object, args| Message::Command {
+        stream_id: 0,
+        cmd: RtmpCommand {
+            name: name.into(),
+            transaction_id: 1.0,
+            command_object: object,
+            args,
+        },
+    };
+    let app = Amf0Value::Object(vec![("app".into(), Amf0Value::String("live".into()))]);
+    let messages = [
+        command("connect", app, vec![]),
+        command(
+            "publish",
+            Amf0Value::Null,
+            vec![Amf0Value::String(INGEST_KEY.into())],
+        ),
+        Message::Video {
+            stream_id: 1,
+            timestamp: 0,
+            payload: Bytes::from_static(AVC_HEADER),
+        },
+        Message::Audio {
+            stream_id: 1,
+            timestamp: 0,
+            payload: Bytes::from_static(AAC_HEADER),
+        },
+        Message::Video {
+            stream_id: 1,
+            timestamp: 0,
+            payload: Bytes::from_static(AVC_KEYFRAME),
+        },
+    ];
+    let mut encoder = ChunkEncoder::new();
+    let wire: Vec<u8> = messages
+        .into_iter()
+        .flat_map(|message| encoder.encode(&message.into_raw()).concat())
+        .collect();
+    stream.write_all(&wire).await.unwrap();
+
+    let media = AVC_HEADER.len() + AAC_HEADER.len() + AVC_KEYFRAME.len();
+    wait_for(
+        router.api_addr,
+        |s| s["destinations"][0]["bytes_sent"] == media,
+        Duration::from_secs(5),
+    )
+    .await;
     router.shutdown().await;
 }

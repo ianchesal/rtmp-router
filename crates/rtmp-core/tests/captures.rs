@@ -37,11 +37,21 @@ fn replay(bytes: &[u8], split: usize) -> Vec<ServerEvent> {
     let mut session = ServerSession::new(4096);
     let mut events = Vec::new();
     for piece in bytes.chunks(split) {
-        for event in session.feed(piece).expect("capture replays cleanly") {
-            if matches!(event, ServerEvent::PublishRequested { .. }) {
-                session.accept_publish();
+        let mut batch = session.feed(piece).expect("capture replays cleanly");
+        loop {
+            let mut requested = false;
+            for event in batch {
+                if matches!(event, ServerEvent::PublishRequested { .. }) {
+                    session.accept_publish();
+                    requested = true;
+                }
+                events.push(event);
             }
-            events.push(event);
+            if !requested {
+                break;
+            }
+            // What was read along with the request is still buffered.
+            batch = session.feed(&[]).expect("capture replays cleanly");
         }
         session.drain_output();
     }
