@@ -3,4 +3,8 @@
 
 pub mod amf0;
 pub mod chunk;
+pub mod flv;
 pub mod handshake;
+pub mod message;
+
+pub use flv::{AudioCodec, VideoCodec};
