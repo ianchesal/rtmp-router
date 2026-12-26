@@ -17,7 +17,7 @@ use crate::stream_info::StreamInfo;
 const DEFAULT_FRAME_INTERVAL_MS: u32 = 33;
 /// Legacy AVC packet type of an end of sequence.
 const LEGACY_END_OF_SEQUENCE: u8 = 2;
-/// Enhanced RTMP packet types which carry no picture.
+/// Enhanced RTMP video packet types which carry no picture.
 const EX_SEQUENCE_END: u8 = 2;
 const EX_METADATA: u8 = 4;
 /// Indexes into [`Hub::headers`].
@@ -192,30 +192,38 @@ impl Hub {
             return;
         };
         self.state.info.audio = Some(tag.codec);
-        self.ingest(MediaFrame {
+        let frame = MediaFrame {
             kind: FrameKind::Audio,
             timestamp: ts,
             is_keyframe: false,
             is_sequence_header: tag.is_sequence_header,
             payload,
-        });
+        };
+        self.ingest(frame, !tag.is_sequence_header);
     }
 
     pub fn on_video(&mut self, ts: u32, payload: Bytes) -> Result<(), FlvError> {
         let tag = parse_video_tag(&payload)?;
+        // Swallowed: OBS's stop footer is stamped zero, and an output must not
+        // end its upstream sequence while the stream may still resume.
+        if is_sequence_end(tag, &payload) {
+            return Ok(());
+        }
         self.state.info.video = Some(tag.codec);
         self.state.info.ex_video = tag.is_ex_header;
-        let is_keyframe = is_coded_keyframe(tag, &payload);
-        if !tag.is_sequence_header {
+        let is_coded = !tag.is_sequence_header && !is_ex_metadata(tag, &payload);
+        let is_keyframe = is_coded && tag.is_keyframe;
+        if is_coded {
             self.observe_video(ts, is_keyframe);
         }
-        self.ingest(MediaFrame {
+        let frame = MediaFrame {
             kind: FrameKind::Video,
             timestamp: ts,
             is_keyframe,
             is_sequence_header: tag.is_sequence_header,
             payload,
-        });
+        };
+        self.ingest(frame, is_coded);
         Ok(())
     }
 
@@ -273,7 +281,8 @@ impl Hub {
     }
 
     /// Handles an audio or video frame still carrying the publisher's time.
-    fn ingest(&mut self, mut frame: MediaFrame) {
+    /// Only coded media advances the timeline that a republish continues.
+    fn ingest(&mut self, mut frame: MediaFrame, is_coded: bool) {
         let slot = match frame.kind {
             FrameKind::Video => VIDEO,
             _ => AUDIO,
@@ -299,7 +308,13 @@ impl Hub {
             self.ts_offset = last.wrapping_add(interval).wrapping_sub(frame.timestamp);
         }
         frame.timestamp = frame.timestamp.wrapping_add(self.ts_offset);
-        self.last_ingest_ts = Some(frame.timestamp);
+        if is_coded
+            && self
+                .last_ingest_ts
+                .is_none_or(|last| forward_gap(last, frame.timestamp).is_some())
+        {
+            self.last_ingest_ts = Some(frame.timestamp);
+        }
 
         if frame.is_sequence_header {
             self.headers[slot] = Some(Header {
@@ -336,6 +351,8 @@ impl Hub {
         }
         self.reset_gop();
         self.ts_offset = 0;
+        // The old timeline is over, and may be ahead of the new one.
+        self.last_ingest_ts = None;
         self.state.generation += 1;
         // Outputs must see the new generation before any frame of the new stream.
         self.publish_state();
@@ -408,19 +425,22 @@ impl Hub {
     }
 }
 
-/// A keyframe with a picture in it, so decoding can start there. The tag's own
-/// flag is also set on sequence headers, sequence ends and ex-header metadata.
-fn is_coded_keyframe(tag: VideoTagInfo, payload: &[u8]) -> bool {
-    if !tag.is_keyframe || tag.is_sequence_header {
-        return false;
-    }
+fn is_sequence_end(tag: VideoTagInfo, payload: &[u8]) -> bool {
     if tag.is_ex_header {
-        let packet_type = payload.first().map(|b| b & 0x0f);
-        !matches!(packet_type, Some(EX_SEQUENCE_END | EX_METADATA))
+        ex_packet_type(payload) == Some(EX_SEQUENCE_END)
     } else {
         // Only AVC has a packet type byte.
-        !(tag.codec == VideoCodec::H264 && payload.get(1) == Some(&LEGACY_END_OF_SEQUENCE))
+        tag.codec == VideoCodec::H264 && payload.get(1) == Some(&LEGACY_END_OF_SEQUENCE)
     }
+}
+
+/// Ex-header metadata carries no picture, though it may be flagged a keyframe.
+fn is_ex_metadata(tag: VideoTagInfo, payload: &[u8]) -> bool {
+    tag.is_ex_header && ex_packet_type(payload) == Some(EX_METADATA)
+}
+
+fn ex_packet_type(payload: &[u8]) -> Option<u8> {
+    payload.first().map(|b| b & 0x0f)
 }
 
 /// The time from `earlier` to `later`, allowing for wrapping. `None` if `later`
@@ -633,7 +653,80 @@ mod tests {
             let burst = hub.startup_burst();
             assert!(burst.iter().any(|f| f.timestamp == 0), "{end:?}");
             assert_eq!(rx.borrow().info.keyint_s, None);
-            assert!(!drain(&q)[1].is_keyframe, "{end:?}");
+            assert!(drain(&q).iter().skip(1).all(|f| !f.is_keyframe), "{end:?}");
+        }
+    }
+
+    const HEVC_END: &[u8] = &[0x92, b'h', b'v', b'c', b'1'];
+
+    /// Republishes with the headers of `ended_at` and returns the time of the
+    /// first new frame.
+    fn resumed_at(hub: &mut Hub, q: &SharedQueue) -> u32 {
+        hub.publish_start();
+        drain(q);
+        headers(hub, 0);
+        video(hub, 0, KEY);
+        drain(q).last().unwrap().timestamp
+    }
+
+    #[test]
+    fn grace_resume_ignores_trailing_sequence_end() {
+        let (mut hub, _rx) = hub();
+        let q = output(&mut hub, "a");
+        hub.publish_start();
+        metadata(&mut hub);
+        headers(&mut hub, 0);
+        video(&mut hub, 5000, KEY);
+        video(&mut hub, 0, HEVC_END);
+        hub.publish_end();
+        assert_eq!(resumed_at(&mut hub, &q), 5033);
+    }
+
+    #[test]
+    fn only_coded_media_advances_the_timeline() {
+        // Ex-header metadata, a header and an audio frame which steps back.
+        let late: [(&[u8], u32); 2] = [(&[0x94, b'h', b'v', b'c', b'1'], 9000), (VIDEO_SEQ, 9000)];
+        let (mut hub, _rx) = hub();
+        let q = output(&mut hub, "a");
+        hub.publish_start();
+        metadata(&mut hub);
+        headers(&mut hub, 0);
+        video(&mut hub, 5000, KEY);
+        audio(&mut hub, 4990, SOUND);
+        for (payload, ts) in late {
+            video(&mut hub, ts, payload);
+        }
+        hub.publish_end();
+        assert_eq!(resumed_at(&mut hub, &q), 5033);
+    }
+
+    #[test]
+    fn timeline_restarts_after_changed_headers() {
+        let (mut hub, _rx, q) = ended_at(5000);
+        let changed: &[u8] = &[0xaf, 0, 0x11, 0x90];
+        hub.publish_start();
+        video(&mut hub, 0, VIDEO_SEQ);
+        audio(&mut hub, 0, changed);
+        video(&mut hub, 40, KEY);
+        hub.publish_end();
+        hub.publish_start();
+        drain(&q);
+        video(&mut hub, 0, VIDEO_SEQ);
+        audio(&mut hub, 0, changed);
+        video(&mut hub, 0, KEY);
+        assert_eq!(drain(&q).last().unwrap().timestamp, 73);
+    }
+
+    #[test]
+    fn sequence_end_not_forwarded() {
+        for end in [&[0x17, 2, 0, 0, 0], HEVC_END] {
+            let (mut hub, _rx) = hub();
+            let q = output(&mut hub, "a");
+            hub.publish_start();
+            video(&mut hub, 0, KEY);
+            video(&mut hub, 33, end);
+            assert_eq!(times(&drain(&q)), [0], "{end:?}");
+            assert_eq!(times(&hub.startup_burst()), [0], "{end:?}");
         }
     }
 
