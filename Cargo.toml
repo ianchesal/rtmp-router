@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rtmp-core"]
+members = ["crates/rtmp-core", "crates/rtmp-router"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,9 @@ license = "MIT"
 bytes = "1"
 thiserror = "2"
 proptest = "1"
+serde = { version = "1", features = ["derive"] }
+subtle = "2"
+toml = "1"
 rand = "0.10"
 
 [profile.release]

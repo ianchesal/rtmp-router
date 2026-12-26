@@ -1,0 +1,42 @@
+# rtmp-router example configuration.
+# Stream keys never go in this file: name an environment variable (key_env) or a file (key_file).
+
+[ingest]
+listen = "0.0.0.0:1935"
+app = "live"
+key_env = "RTMP_ROUTER_INGEST_KEY"
+grace_ms = 10000
+idle_timeout_ms = 5000
+seq_header_wait_ms = 3000
+
+[api]
+listen = "0.0.0.0:8080"
+
+[defaults] # optional output defaults; any destination can override
+queue_max_ms = 3000
+queue_max_bytes = 8388608
+stall_reconnect_ms = 10000
+
+[[destination]]
+name = "test"
+preset = "null"
+# record_path = "/tmp/rtmp-router-test.flv"
+
+[[destination]]
+name = "soop"
+preset = "soop"
+key_env = "SOOP_STREAM_KEY"
+
+[[destination]]
+name = "twitch"
+preset = "twitch"
+server = "us-west-oregon"
+key_env = "TWITCH_STREAM_KEY"
+# Or read the key from a file, which can be rotated with a reload:
+# key_file = "/run/secrets/twitch_key"
+
+[[destination]]
+name = "youtube"
+preset = "youtube"
+key_env = "YOUTUBE_STREAM_KEY"
+enabled = false
