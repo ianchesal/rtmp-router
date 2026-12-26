@@ -295,6 +295,7 @@ dependencies = [
 name = "rtmp-router"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "rtmp-core",
  "serde",
  "subtle",

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rtmp-core = { path = "../rtmp-core" }
+bytes.workspace = true
 serde.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
