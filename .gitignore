@@ -1,3 +1,5 @@
 /target/
 .env
 *.flv
+.claude/worktrees/
+.superpowers/
