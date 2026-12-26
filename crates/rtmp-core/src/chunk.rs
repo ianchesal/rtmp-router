@@ -526,14 +526,17 @@ mod tests {
 
     #[test]
     fn abort_discards_partial_message() {
-        let mut enc = ChunkEncoder::new();
         let mut dec = ChunkDecoder::new();
-        let segs = enc.encode(&msg(4, 0, 300));
-        feed(&mut dec, &segs[..2]);
+        let m = msg(4, 0, 300);
+        feed(&mut dec, &ChunkEncoder::new().encode(&m)[..2]);
         assert_eq!(dec.next_message(), Ok(None));
         dec.abort(4);
-        let m = msg(4, 40, 50);
-        feed(&mut dec, &enc.encode(&m));
+        // Only fmt 3 chunks show the difference: any other header restarts the
+        // message anyway.
+        for part in m.payload.chunks(128) {
+            dec.push(&[0xc4]);
+            dec.push(part);
+        }
         assert_eq!(next(&mut dec), m);
     }
 
