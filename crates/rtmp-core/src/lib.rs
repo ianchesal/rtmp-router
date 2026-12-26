@@ -2,3 +2,4 @@
 #![forbid(unsafe_code)]
 
 pub mod amf0;
+pub mod handshake;

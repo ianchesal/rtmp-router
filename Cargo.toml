@@ -11,6 +11,7 @@ license = "MIT"
 bytes = "1"
 thiserror = "2"
 proptest = "1"
+rand = "0.10"
 
 [profile.release]
 panic = "unwind"
