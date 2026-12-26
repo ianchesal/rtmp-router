@@ -4,14 +4,11 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use super::SessionError;
+use super::{Link, SessionError, WINDOW, object, protocol, string};
 use crate::amf0::{self, Amf0Value};
-use crate::chunk::{ChunkDecoder, ChunkEncoder};
 use crate::handshake::ServerHandshake;
 use crate::message::{Command, Message, UserControl};
 
-/// Window we advertise, and assume for the peer until it names its own.
-const WINDOW: u32 = 2_500_000;
 const LIMIT_DYNAMIC: u8 = 2;
 /// The only message stream handed out by `createStream`.
 const STREAM_ID: u32 = 1;
@@ -79,28 +76,23 @@ enum State {
 /// Feed it what the socket reads, then write out [`drain_output`](Self::drain_output).
 pub struct ServerSession {
     state: State,
-    decoder: ChunkDecoder,
-    encoder: ChunkEncoder,
-    output: Vec<Bytes>,
+    link: Link,
     out_chunk_size: u32,
     /// Set by `connect`.
     app: Option<String>,
-    peer_window: u32,
-    /// `bytes_received` as of the last Ack.
-    acked: u64,
+    #[cfg(test)]
+    connect_object: Option<Amf0Value>,
 }
 
 impl ServerSession {
     pub fn new(out_chunk_size: u32) -> Self {
         Self {
             state: State::Handshake(ServerHandshake::new()),
-            decoder: ChunkDecoder::new(),
-            encoder: ChunkEncoder::new(),
-            output: Vec::new(),
+            link: Link::new(),
             out_chunk_size,
             app: None,
-            peer_window: WINDOW,
-            acked: 0,
+            #[cfg(test)]
+            connect_object: None,
         }
     }
 
@@ -109,27 +101,33 @@ impl ServerSession {
         if let State::Handshake(handshake) = &mut self.state {
             let step = handshake.feed(input)?;
             if !step.send.is_empty() {
-                self.output.push(step.send.into());
+                self.link.output.push(step.send.into());
             }
             if step.done {
                 self.state = State::Connected;
-                self.decoder.push(&step.leftover);
+                self.link.decoder.push(&step.leftover);
             }
         } else {
-            self.decoder.push(input);
+            self.link.decoder.push(input);
         }
 
         let mut events = Vec::new();
-        while let Some(raw) = self.decoder.next_message()? {
-            self.handle(Message::decode(raw)?, &mut events)?;
+        while let Some(msg) = self.link.next_message()? {
+            self.handle(msg, &mut events)?;
         }
-        self.acknowledge();
+        self.link.acknowledge();
         Ok(events)
     }
 
     /// Takes the bytes to write to the peer, in order.
     pub fn drain_output(&mut self) -> Vec<Bytes> {
-        std::mem::take(&mut self.output)
+        std::mem::take(&mut self.link.output)
+    }
+
+    /// The command object of the peer's `connect`.
+    #[cfg(test)]
+    pub(crate) fn last_connect_object(&self) -> Option<&Amf0Value> {
+        self.connect_object.as_ref()
     }
 
     /// Does nothing unless a publish request is pending.
@@ -138,7 +136,8 @@ impl ServerSession {
             return;
         };
         self.state = State::Publishing;
-        self.send(Message::UserControl(UserControl::StreamBegin(stream_id)));
+        self.link
+            .send(Message::UserControl(UserControl::StreamBegin(stream_id)));
         self.send_status(stream_id, "status", "NetStream.Publish.Start", "publishing");
     }
 
@@ -154,12 +153,6 @@ impl ServerSession {
     fn handle(&mut self, msg: Message, events: &mut Vec<ServerEvent>) -> Result<(), SessionError> {
         let publishing = matches!(self.state, State::Publishing);
         match msg {
-            Message::SetChunkSize(n) => self.decoder.set_chunk_size(n),
-            Message::Abort(csid) => self.decoder.abort(csid),
-            Message::WindowAckSize(n) => self.peer_window = n,
-            Message::UserControl(UserControl::PingRequest(n)) => {
-                self.send(Message::UserControl(UserControl::PingResponse(n)));
-            }
             Message::Command { stream_id, cmd } => self.command(stream_id, cmd, events)?,
             // Metadata the peer sent in a form we cannot read is not worth
             // dropping the stream over.
@@ -233,10 +226,14 @@ impl ServerSession {
         };
         self.app = Some(app.trim_end_matches('/').to_owned());
 
-        self.send(Message::WindowAckSize(WINDOW));
-        self.send(Message::SetPeerBandwidth(WINDOW, LIMIT_DYNAMIC));
-        self.send(Message::SetChunkSize(self.out_chunk_size));
-        self.encoder.set_chunk_size(self.out_chunk_size);
+        self.link.send(Message::WindowAckSize(WINDOW));
+        self.link
+            .send(Message::SetPeerBandwidth(WINDOW, LIMIT_DYNAMIC));
+        self.link.set_out_chunk_size(self.out_chunk_size);
+        #[cfg(test)]
+        {
+            self.connect_object = Some(cmd.command_object.clone());
+        }
 
         let properties = object(vec![
             ("fmsVer", string("FMS/3,0,1,123")),
@@ -254,17 +251,8 @@ impl ServerSession {
         Ok(())
     }
 
-    fn acknowledge(&mut self) {
-        let received = self.decoder.bytes_received();
-        if self.peer_window > 0 && received - self.acked >= u64::from(self.peer_window) {
-            self.acked = received;
-            // The sequence number wraps at 32 bits.
-            self.send(Message::Ack(received as u32));
-        }
-    }
-
     fn send_result(&mut self, name: &str, tid: f64, object: Amf0Value, args: Vec<Amf0Value>) {
-        self.send(Message::Command {
+        self.link.send(Message::Command {
             stream_id: 0,
             cmd: Command {
                 name: name.into(),
@@ -276,7 +264,7 @@ impl ServerSession {
     }
 
     fn send_status(&mut self, stream_id: u32, level: &str, code: &str, description: &str) {
-        self.send(Message::Command {
+        self.link.send(Message::Command {
             stream_id,
             cmd: Command {
                 name: "onStatus".into(),
@@ -285,10 +273,6 @@ impl ServerSession {
                 args: vec![info(level, code, description)],
             },
         });
-    }
-
-    fn send(&mut self, msg: Message) {
-        self.output.extend(self.encoder.encode(&msg.into_raw()));
     }
 }
 
@@ -300,18 +284,6 @@ fn metadata(values: Vec<Amf0Value>) -> Option<ServerEvent> {
     Some(ServerEvent::Metadata {
         values: values.collect(),
     })
-}
-
-fn protocol(reason: &str) -> SessionError {
-    SessionError::Protocol(reason.into())
-}
-
-fn string(s: &str) -> Amf0Value {
-    Amf0Value::String(s.into())
-}
-
-fn object(props: Vec<(&str, Amf0Value)>) -> Amf0Value {
-    Amf0Value::Object(props.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 
 /// The information object of `onStatus`, `_result` and `_error`.
