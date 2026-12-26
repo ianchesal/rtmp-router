@@ -28,7 +28,8 @@ impl OutputQueue {
 
     /// Queues a frame and returns how many frames this push dropped.
     ///
-    /// Going over either limit starts skip mode, which discards incoming inter
+    /// Queued video spanning more than `max_ms`, or more than `max_bytes`
+    /// queued in total, starts skip mode. That discards incoming inter
     /// frames until the next video keyframe replaces the queued video. Audio
     /// older than `max_ms` is purged. Data and sequence headers always stay.
     pub fn push(&mut self, f: MediaFrame) -> u32 {
@@ -51,7 +52,11 @@ impl OutputQueue {
                 .purge(|q| is_droppable_audio(q) && newest.saturating_sub(q.timestamp) > max_ms);
         }
 
-        if self.span_ms() > self.limits.max_ms || self.bytes > self.limits.max_bytes {
+        // Video only: the audio purge keeps up to `max_ms` of audio, so timing
+        // from the oldest audio would restart skipping right after a keyframe.
+        if self.span_of(is_droppable_video) > self.limits.max_ms
+            || self.bytes > self.limits.max_bytes
+        {
             self.skipping = true;
         }
         dropped
@@ -68,10 +73,12 @@ impl OutputQueue {
     /// Sequence headers and data don't count: they are never dropped and often
     /// carry a zero timestamp. Zero if the newest is behind the oldest.
     pub fn span_ms(&self) -> u32 {
-        let mut media = self
-            .frames
-            .iter()
-            .filter(|f| is_droppable_audio(f) || is_droppable_video(f));
+        self.span_of(|f| is_droppable_audio(f) || is_droppable_video(f))
+    }
+
+    /// Time from the oldest to the newest queued frame matching `counted`.
+    fn span_of(&self, counted: impl Fn(&MediaFrame) -> bool) -> u32 {
+        let mut media = self.frames.iter().filter(|f| counted(f));
         let Some(oldest) = media.next() else {
             return 0;
         };
@@ -304,6 +311,38 @@ mod tests {
             q.push(video(t, false));
         }
         assert!(!drain(&mut q).is_empty());
+    }
+
+    #[test]
+    fn resumes_after_stall_with_interleaved_av() {
+        // 10 s of 30 fps video (2 s GOP) and 23 ms audio, never popped.
+        let mut frames: Vec<MediaFrame> = (0..300).map(gop_frame).collect();
+        frames.extend((0..=10_000 / 23).map(|i| audio(i * 23)));
+        frames.sort_by_key(|f| f.timestamp);
+
+        let mut q = queue(1 << 20);
+        let mut resumes = 0;
+        // Inter frames still to check after a resuming keyframe (1 s of them).
+        let mut following = 0;
+        for f in frames {
+            let (t, keyframe) = (f.timestamp, f.is_keyframe);
+            let is_video = matches!(f.kind, FrameKind::Video);
+            let was_skipping = q.skipping;
+            let len = q.len();
+            let dropped = q.push(f);
+            if is_video && keyframe && was_skipping {
+                resumes += 1;
+                following = 30;
+                assert!(!q.skipping, "still skipping after keyframe at {t}");
+            } else if is_video && following > 0 {
+                following -= 1;
+                assert_eq!(dropped, 0, "inter frame at {t} dropped");
+                assert_eq!(q.len(), len + 1, "inter frame at {t} not queued");
+                assert!(!q.skipping, "skipping again at {t}");
+            }
+        }
+        assert_eq!(resumes, 2);
+        assert!(!q.skipping);
     }
 
     #[test]
