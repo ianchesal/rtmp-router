@@ -1,11 +1,16 @@
-//! The RTMP fan-out router: configuration, presets, secrets, the per-route hub and
-//! output queueing.
+//! The RTMP fan-out router: configuration, presets, secrets, the ingest server, the
+//! per-route hub, outputs and the status API.
 #![forbid(unsafe_code)]
 
+pub mod api;
+pub mod app;
 pub mod config;
 pub mod hub;
+pub mod ingest;
 pub mod media;
+pub mod output;
 pub mod presets;
 pub mod queue;
 pub mod secret;
+pub mod status;
 pub mod stream_info;

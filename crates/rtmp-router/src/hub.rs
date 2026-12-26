@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use rtmp_core::VideoCodec;
@@ -23,6 +23,14 @@ const EX_METADATA: u8 = 4;
 /// Indexes into [`Hub::headers`].
 const VIDEO: usize = 0;
 const AUDIO: usize = 1;
+
+/// Lock this before an output's queue or the status board, never after.
+pub type SharedHub = Arc<Mutex<Hub>>;
+
+/// Locks even if a holder has panicked: one bad task must not stop the rest.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// One output's queue, shared between the hub and the output task.
 pub struct SharedQueue {
@@ -403,11 +411,7 @@ impl Hub {
             if !output.accepting.load(Ordering::Acquire) {
                 continue;
             }
-            let dropped = output
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(frame.clone());
+            let dropped = lock(&output.queue).push(frame.clone());
             output.dropped.fetch_add(dropped.into(), Ordering::Relaxed);
             output.notify.notify_one();
         }
