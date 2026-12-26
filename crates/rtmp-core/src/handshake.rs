@@ -45,7 +45,7 @@ impl ServerHandshake {
         self.buf.extend_from_slice(input);
         let mut send = Vec::new();
         if let ServerState::AwaitC0C1 = self.state {
-            check_version(&self.buf)?;
+            check_version(&mut self.buf)?;
             if self.buf.len() > PACKET_LEN {
                 send.push(VERSION);
                 send.extend_from_slice(&packet());
@@ -96,7 +96,7 @@ impl ClientHandshake {
         self.buf.extend_from_slice(input);
         let mut send = Vec::new();
         if let ClientState::AwaitS0S1 = self.state {
-            check_version(&self.buf)?;
+            check_version(&mut self.buf)?;
             if self.buf.len() > PACKET_LEN {
                 // C2 echoes S1.
                 send.extend(self.buf.drain(..1 + PACKET_LEN).skip(1));
@@ -116,10 +116,15 @@ impl ClientHandshake {
     }
 }
 
-/// Checks C0/S0 as soon as it arrives.
-fn check_version(buf: &[u8]) -> Result<(), HandshakeError> {
+/// Checks C0/S0 as soon as it arrives. A rejected peer's input is dropped,
+/// keeping only the version byte so that later calls fail the same way.
+fn check_version(buf: &mut Vec<u8>) -> Result<(), HandshakeError> {
     match buf.first() {
-        Some(&v) if v != VERSION => Err(HandshakeError::UnsupportedVersion(v)),
+        Some(&v) if v != VERSION => {
+            buf.truncate(1);
+            buf.shrink_to_fit();
+            Err(HandshakeError::UnsupportedVersion(v))
+        }
         _ => Ok(()),
     }
 }
@@ -231,6 +236,32 @@ mod tests {
         assert!(step.done);
         assert_eq!(step.send, s[1..1 + 1536], "C2 echoes S1");
         assert_eq!(step.leftover, [7, 8, 9]);
+    }
+
+    #[test]
+    fn client_accepts_s2_that_differs_from_c1() {
+        let (mut client, c) = ClientHandshake::start();
+        let mut s = ServerHandshake::new().feed(&c).unwrap().send;
+        let s2 = &mut s[1 + 1536..];
+        for i in (0..8).chain([100, 700, 1535]) {
+            s2[i] ^= 0xff;
+        }
+        let step = client.feed(&s).unwrap();
+        assert!(step.done);
+        assert!(step.leftover.is_empty());
+    }
+
+    #[test]
+    fn rejected_handshake_stops_buffering() {
+        let mut server = ServerHandshake::new();
+        let (mut client, _) = ClientHandshake::start();
+        let expected = HandshakeError::UnsupportedVersion(6);
+        for input in [[6; 4096], [3; 4096]] {
+            assert_eq!(server.feed(&input).unwrap_err(), expected);
+            assert_eq!(client.feed(&input).unwrap_err(), expected);
+            assert_eq!(server.buf.len(), 1);
+            assert_eq!(client.buf.len(), 1);
+        }
     }
 
     #[test]
