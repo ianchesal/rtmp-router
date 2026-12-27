@@ -41,6 +41,9 @@ const READ_BUFFER: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// From being connected to `PublishStarted`.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a publish must last to clear the failures before it. Some servers
+/// accept a bad key and only then drop the stream, so a start proves nothing.
+const STABLE_PUBLISH: Duration = Duration::from_secs(10);
 /// For ending the publish cleanly. A server which takes longer is cut off.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often to look again at a blocked write which had nothing queued behind it.
@@ -150,8 +153,8 @@ struct Link {
 
 struct Live {
     session: ClientSession,
-    /// Stays set after a rejection.
-    started: bool,
+    /// When the publish started. Stays set after a rejection.
+    started: Option<Instant>,
     video: RateMeter,
     audio: RateMeter,
 }
@@ -195,7 +198,7 @@ struct RtmpOutput {
     queue: Arc<SharedQueue>,
     status: StatusBoard,
     backoff: Backoff,
-    /// In a row.
+    /// Since the last publish which lasted for `STABLE_PUBLISH`.
     publish_failures: u32,
     /// The last attempt failed.
     retrying: bool,
@@ -345,7 +348,7 @@ impl RtmpOutput {
         let link = Link {
             live: Mutex::new(Live {
                 session,
-                started: false,
+                started: None,
                 video: RateMeter::default(),
                 audio: RateMeter::default(),
             }),
@@ -364,14 +367,20 @@ impl RtmpOutput {
         self.leave_stream();
 
         let mut live = link.live.into_inner().unwrap_or_else(|e| e.into_inner());
-        if live.started {
+        let was_stable = live
+            .started
+            .is_some_and(|started| started.elapsed() >= STABLE_PUBLISH);
+        if was_stable {
             self.backoff.reset();
             self.publish_failures = 0;
         }
         let end = match stop {
             Ok(Some(fault)) => {
-                let is_publish_failure = matches!(fault, Fault::Rejected(_))
-                    || (live.session.is_handshake_complete() && !live.started);
+                let is_publish_failure = match fault {
+                    Fault::Rejected(_) => true,
+                    Fault::Closed | Fault::Lost(_) if live.started.is_some() => !was_stable,
+                    _ => live.session.is_handshake_complete() && live.started.is_none(),
+                };
                 return End::Failed {
                     fault,
                     is_publish_failure,
@@ -405,7 +414,7 @@ impl RtmpOutput {
         let deadline = Instant::now() + PUBLISH_TIMEOUT;
         let mut buf = vec![0; READ_BUFFER];
         loop {
-            let started = lock(&link.live).started;
+            let started = lock(&link.live).started.is_some();
             let read = if started {
                 reader.read(&mut buf).await
             } else {
@@ -435,7 +444,7 @@ impl RtmpOutput {
                 // The rejection may have been read along with the start.
                 ClientEvent::PublishStarted if !live.session.is_publishing() => {}
                 ClientEvent::PublishStarted => {
-                    live.started = true;
+                    live.started = Some(Instant::now());
                     if !self.join_stream(&mut live, generation) {
                         return Err(None);
                     }
@@ -570,7 +579,7 @@ impl RtmpOutput {
             refresh.tick().await;
             let (video_kbps, audio_kbps, fps) = {
                 let mut live = lock(&link.live);
-                if !live.started {
+                if live.started.is_none() {
                     continue;
                 }
                 let now = std::time::Instant::now();
@@ -674,7 +683,7 @@ async fn stream_over(mut hub_rx: watch::Receiver<HubState>, generation: u64) {
 /// The fault for a connection which has ended, with an error or without.
 fn lost(link: &Link, error: Option<&io::Error>) -> Fault {
     let live = lock(&link.live);
-    if live.session.is_handshake_complete() && !live.started {
+    if live.session.is_handshake_complete() && live.started.is_none() {
         return Fault::ClosedBeforeStart;
     }
     error.map_or(Fault::Closed, |error| Fault::Lost(error.kind()))

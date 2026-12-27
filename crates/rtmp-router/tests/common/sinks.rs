@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtmp_core::amf0::Amf0Value;
 use rtmp_core::chunk::ChunkEncoder;
@@ -85,6 +85,12 @@ enum Behavior {
     Reject,
     /// Accepts the first publish, then ends it with an error after some media.
     RejectMidPublish,
+    /// Accepts every publish, then ends it with an error after some media.
+    AcceptThenReject,
+    /// Accepts every publish, then closes the connection after some media.
+    AcceptThenClose,
+    /// The same, but keeps the second connection for this long.
+    CloseSecondAfter(Duration),
     /// Never answers the publish.
     IgnorePublish,
     /// Never says anything at all.
@@ -105,8 +111,8 @@ pub enum Seen {
 pub struct Sink {
     pub addr: SocketAddr,
     pub connections: Arc<AtomicUsize>,
-    /// Publish requests.
-    pub attempts: Arc<AtomicUsize>,
+    /// When each publish was requested.
+    attempts: Arc<Mutex<Vec<Instant>>>,
     /// What each connection received, in order of connection.
     seen: Arc<Mutex<Vec<Vec<Seen>>>>,
     task: JoinHandle<()>,
@@ -123,6 +129,8 @@ pub struct ClosingSink;
 pub struct RejectingSink;
 pub struct RecordingSink;
 pub struct MidPublishRejectingSink;
+pub struct AcceptThenRejectSink;
+pub struct AcceptThenCloseSink;
 pub struct IgnoringSink;
 pub struct MuteSink;
 
@@ -156,6 +164,22 @@ impl MidPublishRejectingSink {
     }
 }
 
+impl AcceptThenRejectSink {
+    pub async fn start() -> Sink {
+        Sink::start(Behavior::AcceptThenReject).await
+    }
+}
+
+impl AcceptThenCloseSink {
+    pub async fn start() -> Sink {
+        Sink::start(Behavior::AcceptThenClose).await
+    }
+
+    pub async fn keeping_the_second_for(time: Duration) -> Sink {
+        Sink::start(Behavior::CloseSecondAfter(time)).await
+    }
+}
+
 impl IgnoringSink {
     pub async fn start() -> Sink {
         Sink::start(Behavior::IgnorePublish).await
@@ -173,7 +197,7 @@ impl Sink {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
-        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let accept = {
             let (connections, attempts) = (Arc::clone(&connections), Arc::clone(&attempts));
@@ -209,7 +233,13 @@ impl Sink {
     }
 
     pub fn attempts(&self) -> usize {
-        self.attempts.load(Ordering::SeqCst)
+        self.attempts.lock().unwrap().len()
+    }
+
+    /// The time between each publish request and the next.
+    pub fn delays(&self) -> Vec<Duration> {
+        let attempts = self.attempts.lock().unwrap();
+        attempts.windows(2).map(|w| w[1] - w[0]).collect()
     }
 
     /// Waits until `pred` holds for what the connections have received.
@@ -233,7 +263,7 @@ impl Sink {
 struct SinkConnection {
     behavior: Behavior,
     index: usize,
-    attempts: Arc<AtomicUsize>,
+    attempts: Arc<Mutex<Vec<Instant>>>,
     seen: Arc<Mutex<Vec<Vec<Seen>>>>,
 }
 
@@ -245,6 +275,7 @@ impl SinkConnection {
         let mut session = ServerSession::new(4096);
         let mut buf = vec![0; 16 * 1024];
         let mut received = 0;
+        let opened = Instant::now();
         loop {
             let n = stream.read(&mut buf).await.unwrap_or(0);
             if n == 0 {
@@ -275,7 +306,23 @@ impl SinkConnection {
             if self.behavior == Behavior::Stall && received > STALL_AFTER {
                 std::future::pending::<()>().await;
             }
-            if self.behavior == Behavior::RejectMidPublish && self.index == 0 && self.has_video() {
+            if !self.has_video() {
+                continue;
+            }
+            let closes = match self.behavior {
+                Behavior::AcceptThenClose => true,
+                Behavior::CloseSecondAfter(time) => self.index != 1 || opened.elapsed() >= time,
+                _ => false,
+            };
+            if closes {
+                return;
+            }
+            let rejects = match self.behavior {
+                Behavior::RejectMidPublish => self.index == 0,
+                Behavior::AcceptThenReject => true,
+                _ => false,
+            };
+            if rejects {
                 let _ = stream.write_all(&mid_publish_error()).await;
                 // Stays open: ending the connection is up to the publisher.
                 while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
@@ -289,7 +336,7 @@ impl SinkConnection {
     fn handle(&self, event: ServerEvent, session: &mut ServerSession) -> bool {
         match event {
             ServerEvent::PublishRequested { app, stream_key } => {
-                self.attempts.fetch_add(1, Ordering::SeqCst);
+                self.attempts.lock().unwrap().push(Instant::now());
                 self.record(Seen::Publish {
                     app,
                     key: stream_key,

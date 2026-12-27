@@ -502,7 +502,7 @@ async fn rejection_mid_publish_reconnects() {
     router.shutdown().await;
 }
 
-/// The rejection counts like one before the start.
+/// A rejection soon after the start counts like one instead of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn rejection_mid_publish_is_a_publish_failure() {
     let sink = MidPublishRejectingSink::start().await;
@@ -511,6 +511,54 @@ async fn rejection_mid_publish_is_a_publish_failure() {
     let _stream = stream(&router, 1000).await;
     let failed = wait_state(&router, "d", "failed").await;
     assert_eq!(failed["last_error"], "NetStream.Publish.Denied");
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_then_reject_reaches_failed_with_default_limit() {
+    let sink = AcceptThenRejectSink::start().await;
+    let router = start_outer("", &[destination("d", &sink.url(), FAST_BACKOFF)]).await;
+    let _stream = stream(&router, 1000).await;
+    let failed = wait_state(&router, "d", "failed").await;
+    assert_eq!(failed["last_error"], "NetStream.Publish.Denied");
+    // More than the longest backoff: it has given up.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sink.attempts(), 5);
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_then_close_backoff_grows() {
+    let sink = AcceptThenCloseSink::start().await;
+    let fields = "backoff_initial_ms = 20\nmax_publish_failures = 10";
+    let router = start_outer("", &[destination("d", &sink.url(), fields)]).await;
+    let _stream = stream(&router, 1000).await;
+    wait_state(&router, "d", "failed").await;
+    let delays = sink.delays();
+    assert_eq!(delays.len(), 9);
+    // Jitter makes any one delay unpredictable, but not its ceiling. Allow for
+    // the time to connect and send a frame.
+    for (n, delay) in delays.iter().enumerate() {
+        let ceiling = Duration::from_millis(20 << n);
+        assert!(*delay <= ceiling + Duration::from_secs(1), "{delays:?}");
+    }
+    // Ceilings reach 5 s, so that all stay this short has odds of 1 in 50,000.
+    let longest = delays.iter().max().unwrap();
+    assert!(*longest > Duration::from_millis(150), "{delays:?}");
+    router.shutdown().await;
+}
+
+/// Failures before a publish which lasted don't add to those after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn stable_publish_resets_the_failure_count() {
+    let lasting = Duration::from_millis(10_500);
+    let sink = AcceptThenCloseSink::keeping_the_second_for(lasting).await;
+    let fields = format!("max_publish_failures = 2\n{FAST_BACKOFF}");
+    let router = start_outer("", &[destination("d", &sink.url(), &fields)]).await;
+    let _stream = stream(&router, 1000).await;
+    wait_state(&router, "d", "failed").await;
+    // One failure, the publish which lasted, then two failures in a row.
+    assert_eq!(sink.attempts(), 4);
     router.shutdown().await;
 }
 
