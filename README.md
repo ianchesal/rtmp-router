@@ -1,96 +1,133 @@
 # rtmp-router
 
 A small RTMP fan-out relay. OBS streams once to `rtmp-router`, which copies the stream, without transcoding,
-to SOOP, Twitch, YouTube or any other RTMP/RTMPS server at the same time. A `null` destination discards the
-stream and reports on it, so you can test without going live.
+to any number of destinations at the same time: SOOP, Twitch, YouTube, any other RTMP/RTMPS server, or several
+accounts on the same service. A `null` destination discards the stream and reports on it, so you can test without
+going live.
 
 A slow or failed destination does not affect OBS or the other destinations, failed connections are retried,
 and a short OBS restart or network blip does not end the upstream streams.
 
 ## Quick start
 
-```sh
-cp crates/rtmp-router/config.example.toml config/config.toml
-cp .env.example .env
-```
+You need an x86-64 machine with Docker Compose on the same network as OBS. In this README, `ROUTER` stands for
+its host name or IP address.
 
-In `.env`, set `RTMP_ROUTER_INGEST_KEY` to a long random string (for example the output of
-`openssl rand -hex 16`).
+1. Create your config and secrets files. Git ignores both.
 
-Every network destination in `config/config.toml` needs a non-empty key, **even with `enabled = false`**, or the
-router stops at startup. For a first run, comment out the `soop`, `twitch` and `youtube` blocks and keep
-`test`. Then:
+   ```sh
+   cp crates/rtmp-router/config.example.toml config/config.toml
+   cp .env.example .env
+   ```
 
-```sh
-docker compose up -d --build
-docker compose ps        # "healthy" after about 30s
-docker compose logs -f
-```
+2. In `.env`, set `RTMP_ROUTER_INGEST_KEY` to a long random string, for example the output of
+   `openssl rand -hex 16`.
 
-The status page is at `http://tranquility:8088/`. The host port is `RTMP_ROUTER_API_PORT` from `.env`
-(default 8088, because 8080 is already taken on tranquility). Inside the container the API stays on 8080.
+3. In `config/config.toml`, keep the `test` destination and comment out `soop`, `twitch` and `youtube` for now.
+   The router does not start if a listed destination has no key, **even with `enabled = false`**.
 
-After editing `config/config.toml`, click **Reload config** on the status page or run
-`curl -X POST http://tranquility:8088/api/reload`. Only the destinations you changed reconnect. Changes to
-`[ingest]` or `[api]` need `docker compose restart`, and changes to `.env` need `docker compose up -d`; both
-interrupt every stream.
+4. Start it:
 
-If your `config.toml` is still in the repo root, where earlier versions read it, move it before you update:
-`mv config.toml config/`.
+   ```sh
+   docker compose up -d --build
+   docker compose ps        # "healthy" after about 30s
+   docker compose logs -f
+   ```
+
+5. [Set up OBS](#obs-setup), start streaming, and open the status page at `http://ROUTER:8088/`. The ingest should
+   be `live` and `test` should be `publishing`.
+
+6. [Add your real destinations](#destinations), one at a time.
+
+To use another port for the status page, set `RTMP_ROUTER_API_PORT` in `.env`.
 
 ## OBS setup
 
 | Setting | Value |
 |---|---|
 | Service | Custom |
-| Server | `rtmp://tranquility:1935/live` |
+| Server | `rtmp://ROUTER:1935/live` |
 | Stream key | the value of `RTMP_ROUTER_INGEST_KEY` |
 | Enhanced Broadcasting (multitrack video) | **off** |
-| Keyframe interval | 2s |
 | Video codec | H.264 |
-| Video bitrate | 6000 kbps or less if Twitch is a destination |
+| Rate control | CBR |
+| Keyframe interval | 2s |
+| Video bitrate | within the lowest limit of your destinations, see below |
 
-Every destination gets the same stream, so Twitch's 6000 kbps limit applies to all of them. SOOP and Twitch
-accept only H.264; a destination which does not accept the stream's codec is shown as `refused` and is not
-connected.
+Every destination gets the same stream, so the strictest one sets the limit:
 
-## Smoke test checklist
+| Preset | Video codecs | Video kbps | Audio kbps |
+|---|---|---|---|
+| `soop` | H.264 | 8000 | 192 |
+| `twitch` | H.264 | 6000 | 320 |
+| `youtube` | H.264, HEVC, AV1 | 51000 | 160 |
 
-Null destination only (`soop`, `twitch` and `youtube` commented out):
+A stream over a bitrate limit gets a warning but is still sent. A destination that does not accept the stream's
+codec is shown as `refused` and is not connected.
 
-- [ ] Start streaming in OBS. The status page shows the ingest `live` and `test` `publishing`.
-- [ ] Video is `h264` and audio is `aac`.
-- [ ] Bitrates and frame rate match the OBS settings.
-- [ ] The keyframe interval is 2s.
-- [ ] Every preset verdict is what you expect (`soop`, `twitch` and `youtube` all `ok`).
-- [ ] Dropped frames stay at 0.
+Each destination is a separate upload. Three destinations at 7500 kbps need about 23 Mbps, plus headroom.
 
-Then the real services, **one at a time**. For each: uncomment its block, set its key in `.env`, set
-`enabled = true` (the example has YouTube off), check the Twitch `server`, and run `docker compose up -d`
-(or just reload if only `config.toml` changed).
+## Destinations
 
-- [ ] SOOP: the destination reaches `publishing` and the stream shows on SOOP.
-- [ ] Twitch: the same, on Twitch.
-- [ ] YouTube: the same, in YouTube Studio.
-- [ ] All three together.
+Each `[[destination]]` block in `config/config.toml` is one output. Names must be unique and can contain spaces.
 
-Destinations can be switched while streaming, from the status page or with
-`curl -X POST http://tranquility:8088/api/destinations/NAME/disable` (or `enable`). Toggles are not saved
-across restarts.
+```toml
+[[destination]]
+name = "SOOP"
+preset = "soop"
+key_env = "SOOP_STREAM_KEY"
+enabled = false
+```
 
-## Configuration
+With `enabled = false`, the destination waits until you click **Enable** on the status page. Without it, **you go
+live there whenever OBS starts streaming**.
 
-`config/config.toml` has `[ingest]`, `[api]`, optional `[defaults]`, and one `[[destination]]` per output; start from
-[the example](crates/rtmp-router/config.example.toml). Every destination field, with its type and default, is
-in the [destination field table](docs/superpowers/specs/2026-12-26-rtmp-router-design.md#destination-fields)
-of the design spec, and the built-in servers are under
-[Presets](docs/superpowers/specs/2026-12-26-rtmp-router-design.md#presets). Twitch needs a regional `server`,
-such as `us-west-oregon`; an unknown name gives an error listing the valid ones.
+Twitch also needs a regional `server`, such as `us-west-oregon`; an unknown name gives an error listing the valid
+ones. YouTube uses its primary server unless you set another.
 
-### Custom destinations
+All fields, with their types and defaults, are in the
+[destination field table](docs/superpowers/specs/2026-12-26-rtmp-router-design.md#destination-fields) of the
+design spec, and all servers are under
+[Presets](docs/superpowers/specs/2026-12-26-rtmp-router-design.md#presets). There is also a complete
+[example config](crates/rtmp-router/config.example.toml).
 
-Any other RTMP or RTMPS server works with the `custom` preset. Put its key in `.env` under a name of your choice,
-and name that variable in `key_env`:
+### Stream keys
+
+Keys never go in `config.toml`. Each destination names one of these instead:
+
+| Field | Where the key is | To add or change a key |
+|---|---|---|
+| `key_env` | a variable in `.env` | `docker compose up -d`, which **interrupts every stream** |
+| `key_file` | a file of its own | reload the config; other destinations keep streaming |
+
+For `key_file`, save the key, and nothing else, in a file in `config/`. The container sees that folder as
+`/etc/rtmp-router/` and runs as uid 65532, which must be able to read the files in it.
+
+### Several accounts on one service
+
+Add one block per account, each with its own name and key. There is no limit on how many can stream at once. For
+two SOOP accounts, save each key in a file, such as `config/soop-main.key` and `config/soop-second.key`, then:
+
+```toml
+[[destination]]
+name = "SOOP main"
+preset = "soop"
+key_file = "/etc/rtmp-router/soop-main.key"
+enabled = false
+
+[[destination]]
+name = "SOOP second"
+preset = "soop"
+key_file = "/etc/rtmp-router/soop-second.key"
+enabled = false
+```
+
+Click **Reload config**, then **Enable** on each account. You can add accounts this way while you are live on others.
+This works the same for every preset. Check that the service's rules allow the same stream on several accounts.
+
+### Custom servers
+
+Any other RTMP or RTMPS server works with the `custom` preset:
 
 ```toml
 [[destination]]
@@ -110,16 +147,62 @@ url = "rtmp://live.example.com/obs?user=obs&pass={key}"
 `custom` has no codec or bitrate limits of its own. Set `video_codecs`, `max_video_kbps` or `keyint_s` to get
 the same checks as the built-in presets.
 
-### Stream keys
+### Testing without going live
 
-Stream keys never go in `config.toml`. Each comes from an environment variable (`key_env`) or a file
-(`key_file`). A rotated `key_file` is picked up by a reload. In the container the router runs as uid 65532,
-which must be able to read `config.toml` and any key file you mount.
+A `null` destination goes through the same queue as a real one and then discards the stream. It also shows whether
+your OBS settings suit SOOP, Twitch and YouTube.
 
-To record what OBS sends, set `record_path = "/recordings/test.flv"` on the `null` destination, uncomment the
+To record what OBS sends, set `record_path = "/recordings/test.flv"` on it, uncomment the
 `./recordings:/recordings` volume in `compose.yaml`, and create `recordings/` writable by uid 65532.
 
-The container healthcheck queries `http://127.0.0.1:8080/api/status`, so leave `[api] listen` on port 8080.
+## Applying changes
+
+| You changed | Do this | Interrupts |
+|---|---|---|
+| a destination or `[defaults]` in `config.toml`, or a `key_file` | click **Reload config** | only the destinations that changed |
+| `[ingest]` or `[api]` in `config.toml` | `docker compose restart` | every stream |
+| `.env` or `compose.yaml` | `docker compose up -d` | every stream |
+| the router itself, to update it | `git pull && docker compose up -d --build` | every stream |
+
+Enable and Disable are not saved: after a restart, each destination goes back to its `enabled` setting.
+
+Leave `[api] listen` on port 8080, because the container's health check uses it.
+
+## Status page
+
+The page refreshes every second.
+
+| State | Meaning |
+|---|---|
+| `idle` | enabled, and waiting for OBS |
+| `connecting` | connecting for the first time |
+| `publishing` | the server accepted the stream |
+| `reconnecting` | the connection failed or was lost, and is being retried |
+| `refused` | the destination does not accept the stream's codec |
+| `failed` | given up after repeated failures; click **Retry** |
+| `disabled` | switched off |
+
+These are highlighted when they need attention:
+
+- **Dropped** counts frames the router skipped because that destination could not keep up. It starts again from 0
+  when you enable the destination. Frames lost between OBS and the router are not included; OBS shows those itself.
+- **Queue** is how far behind the destination is. At 3 seconds, the router starts dropping frames to catch up.
+- **Reconnects** counts attempts to connect again.
+
+If OBS stops, destinations stay connected for 10 seconds (`grace_ms`), so a quick restart does not end your streams.
+
+## Troubleshooting
+
+| Problem | Likely cause |
+|---|---|
+| The router does not start | `docker compose logs` names the setting. Often a key is missing, or a `url` has no path after the host |
+| `NetStream.Publish.Unauthorized` or `NetStream.Publish.BadName` | wrong stream key, user name or password |
+| `connect failed` | wrong host or port, or the server is down |
+| `closed before publish start` | the server did not accept the path or the key |
+| `connection lost` a few seconds after `publishing` | the server ended the stream. Check the path in `url`, then the server's log |
+| Dropped frames on one destination | that service, or the route to it, is slow |
+| Dropped frames on every destination | not enough upload speed; lower the bitrate or disable a destination |
+| OBS cannot connect | the stream key in OBS differs from `RTMP_ROUTER_INGEST_KEY`, or the server is not `rtmp://ROUTER:1935/live` |
 
 ## API
 
@@ -127,9 +210,15 @@ The container healthcheck queries `http://127.0.0.1:8080/api/status`, so leave `
 |---|---|
 | `GET /` | Status page |
 | `GET /api/status` | Ingest and destination status as JSON |
-| `POST /api/destinations/{name}/enable`, `.../disable` | Runtime toggle |
-| `POST /api/reload` | Reread `config.toml` |
+| `POST /api/destinations/{name}/enable`, `.../disable` | Switch a destination on or off until the next restart |
+| `POST /api/reload` | Reread `config.toml` and return what changed, by destination name |
 | `GET /metrics` | Prometheus metrics |
+
+Percent-encode names in a URL. For a destination called `SOOP second`:
+
+```sh
+curl -X POST http://ROUTER:8088/api/destinations/SOOP%20second/enable
+```
 
 ## Security notes
 
@@ -141,12 +230,14 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
   change the router. This is **not** protection against DNS rebinding.
 - **Do not expose the API beyond the LAN**: no port forward, public reverse proxy or tunnel.
 - RTMP ingest is unencrypted, so keep it on the LAN too. The ingest key crosses the network in the clear.
-- `.env` holds your stream keys. It is gitignored; keep it that way.
+- `.env` and the files in `config/` hold your stream keys. Git ignores both; keep it that way.
+- An `rtmp://` destination gets its key unencrypted over the internet. Use `rtmps://` where the service has it.
 
 ## Unverified
 
-Open items from the design spec, none of them confirmed:
+Not confirmed yet:
 
+- Streaming to Twitch and YouTube. Only SOOP and a custom server have been used for real.
 - Twitch's global ingest alias and Twitch RTMPS support. Use the regional hosts. You can still point `url` at
   either.
 - How SOOP fails with Enhanced Broadcasting.

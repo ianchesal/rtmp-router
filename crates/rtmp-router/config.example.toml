@@ -33,13 +33,19 @@ preset = "twitch"
 server = "us-west-oregon"
 key_env = "TWITCH_STREAM_KEY"
 # Or read the key from a file, which can be rotated with a reload:
-# key_file = "/run/secrets/twitch_key"
+# key_file = "/etc/rtmp-router/twitch.key" # config/twitch.key on the host
 
 [[destination]]
 name = "youtube"
 preset = "youtube"
 key_env = "YOUTUBE_STREAM_KEY"
 enabled = false
+
+# Another account on the same service, with its own name and key:
+# [[destination]]
+# name = "soop second"
+# preset = "soop"
+# key_file = "/etc/rtmp-router/soop-second.key" # config/soop-second.key on the host
 
 # Any other RTMP/RTMPS server:
 # [[destination]]
