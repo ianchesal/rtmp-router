@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::api;
-use crate::config::{Config, DestinationKind};
+use crate::config::Config;
 use crate::hub::Hub;
 use crate::ingest::Ingest;
 use crate::output::{self, OutputTask};
@@ -67,20 +67,12 @@ pub async fn start(cfg: Config, opts: StartOptions) -> anyhow::Result<RouterHand
     let cancel = CancellationToken::new();
     let tasks = TaskTracker::new();
 
-    let mut outputs = Vec::new();
-    for dest in cfg.destinations.iter().filter(|dest| dest.enabled) {
-        match dest.kind {
-            DestinationKind::Null { .. } => outputs.push(output::spawn_null(
-                dest,
-                Arc::clone(&hub),
-                hub_rx.clone(),
-                status.clone(),
-            )),
-            DestinationKind::Rtmp { .. } => {
-                tracing::warn!(destination = %dest.name, "RTMP destinations are not supported yet");
-            }
-        }
-    }
+    let outputs = cfg
+        .destinations
+        .iter()
+        .filter(|dest| dest.enabled)
+        .map(|dest| output::spawn(dest, Arc::clone(&hub), hub_rx.clone(), status.clone()))
+        .collect();
 
     let ingest = Arc::new(Ingest {
         cfg: cfg.ingest,

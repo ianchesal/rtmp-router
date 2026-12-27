@@ -108,6 +108,11 @@ impl ClientSession {
         std::mem::take(&mut self.link.output)
     }
 
+    /// The peer has shown that it speaks RTMP.
+    pub fn is_handshake_complete(&self) -> bool {
+        self.handshake.is_none()
+    }
+
     pub fn is_publishing(&self) -> bool {
         matches!(self.state, State::Publishing { .. })
     }
@@ -452,6 +457,18 @@ mod tests {
         pipe.run();
         assert_eq!(pipe.client_events, [ClientEvent::PublishStarted]);
         assert!(pipe.client.is_publishing());
+    }
+
+    #[test]
+    fn handshake_completion_reported() {
+        let mut client = ClientSession::new(config());
+        let mut handshake = ServerHandshake::new();
+        let step = handshake.feed(&client.drain_output().concat()).unwrap();
+        let (last, rest) = step.send.split_last().unwrap();
+        client.feed(rest).unwrap();
+        assert!(!client.is_handshake_complete());
+        client.feed(&[*last]).unwrap();
+        assert!(client.is_handshake_complete());
     }
 
     #[test]

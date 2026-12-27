@@ -84,7 +84,7 @@ pub enum MessageError {
     Truncated,
     #[error("invalid AMF0 in command: {0}")]
     Amf0(#[from] Amf0Error),
-    #[error("command lacks a name or transaction id")]
+    #[error("command has no name, or a bad transaction id")]
     MalformedCommand,
 }
 
@@ -245,13 +245,17 @@ fn encode_user_control(event: UserControl) -> Bytes {
     body.freeze()
 }
 
-/// A missing command object decodes as `Null`.
+/// A missing transaction id decodes as zero, which asks for no reply, and a
+/// missing command object as `Null`.
 fn decode_command(body: &[u8]) -> Result<Command, MessageError> {
     let mut values = amf0::decode_all(body)?.into_iter();
-    let (Some(Amf0Value::String(name)), Some(Amf0Value::Number(transaction_id))) =
-        (values.next(), values.next())
-    else {
+    let Some(Amf0Value::String(name)) = values.next() else {
         return Err(MessageError::MalformedCommand);
+    };
+    let transaction_id = match values.next() {
+        Some(Amf0Value::Number(id)) => id,
+        None => 0.0,
+        Some(_) => return Err(MessageError::MalformedCommand),
     };
     Ok(Command {
         name,
@@ -310,6 +314,26 @@ mod tests {
         let raw = msg.clone().into_raw();
         assert_eq!((raw.csid, raw.type_id, raw.stream_id), (3, 20, 1));
         assert_eq!(Message::decode(raw), Ok(msg));
+    }
+
+    /// ffmpeg's server sends `onFCPublish` like this.
+    #[test]
+    fn command_of_only_a_name_decoded() {
+        let raw = RawMessage {
+            csid: 3,
+            timestamp: 0,
+            type_id: 20,
+            stream_id: 0,
+            payload: amf0::encode(&[Amf0Value::String("onFCPublish".into())]),
+        };
+        let cmd = Command {
+            name: "onFCPublish".into(),
+            transaction_id: 0.0,
+            command_object: Amf0Value::Null,
+            args: vec![],
+        };
+        let expected = Message::Command { stream_id: 0, cmd };
+        assert_eq!(Message::decode(raw), Ok(expected));
     }
 
     #[test]

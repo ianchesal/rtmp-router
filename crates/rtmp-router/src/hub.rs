@@ -259,6 +259,9 @@ impl Hub {
 
     /// Forgets the stream. Does nothing unless in grace, so a late timer can't
     /// end a resumed publish.
+    ///
+    /// Counts as a new generation: a watcher which is slow to look may see the
+    /// next publish and never the idle phase before it.
     pub fn grace_expired(&mut self) {
         if self.state.phase != Phase::Grace {
             return;
@@ -271,6 +274,7 @@ impl Hub {
         self.last_ingest_ts = None;
         self.rebase = None;
         self.state.phase = Phase::Idle;
+        self.state.generation += 1;
         self.state.ready = false;
         self.state.info = StreamInfo::default();
         self.publish_state();
@@ -851,6 +855,20 @@ mod tests {
         // A stale timer must not end a live stream.
         hub.grace_expired();
         assert_eq!(rx.borrow().phase, Phase::Live);
+    }
+
+    /// A watcher can miss the idle phase, but not that the stream restarted.
+    #[test]
+    fn grace_expired_bumps_generation() {
+        let (mut hub, rx, _q) = ended_at(5000);
+        assert_eq!(rx.borrow().generation, 0);
+        hub.grace_expired();
+        assert_eq!(rx.borrow().generation, 1);
+        // A stale timer changes nothing.
+        hub.grace_expired();
+        hub.publish_start();
+        hub.grace_expired();
+        assert_eq!(rx.borrow().generation, 1);
     }
 
     #[test]

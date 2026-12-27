@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod app;
+mod backoff;
 pub mod config;
 pub mod hub;
 pub mod ingest;
@@ -14,3 +15,4 @@ pub mod queue;
 pub mod secret;
 pub mod status;
 pub mod stream_info;
+mod tls;

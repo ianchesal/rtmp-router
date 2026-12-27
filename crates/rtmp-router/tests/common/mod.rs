@@ -1,6 +1,8 @@
 //! Shared by the integration tests, each of which uses only part of it.
 #![allow(dead_code)]
 
+pub mod sinks;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
