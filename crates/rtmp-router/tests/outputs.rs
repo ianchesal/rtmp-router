@@ -3,6 +3,7 @@
 mod common;
 
 use std::io::Write;
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -355,6 +356,101 @@ async fn disabled_destination_never_connects() {
     assert_eq!(off["reconnects"], 0);
     assert_eq!(disabled.connections.load(Ordering::SeqCst), 0);
     assert_eq!(disabled.attempts(), 0);
+    router.shutdown().await;
+}
+
+/// Whether this ffmpeg can encode HEVC.
+fn has_libx265() -> bool {
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .expect("ffmpeg runs");
+    let found = String::from_utf8_lossy(&output.stdout).contains("libx265");
+    if !found {
+        println!("skipping: ffmpeg lacks libx265");
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hevc_refused_for_soop_destination() {
+    if !require_ffmpeg() || !has_libx265() {
+        return;
+    }
+    let sink = ClosingSink::start().await;
+    let rules = "video_codecs = [\"h264\"]";
+    let router = start_outer("", &[destination("soop", &sink.url(), rules)]).await;
+    let mut ffmpeg = ffmpeg_publish(&ingest_url(&router, "live", INGEST_KEY), 3, "libx265");
+    let soop = wait_state(&router, "soop", "refused").await;
+    assert_eq!(soop["verdict"]["level"], "refused");
+    assert_eq!(
+        soop["verdict"]["messages"],
+        serde_json::json!(["codec hevc not accepted by soop"])
+    );
+    // Still refused after the rest of the stream.
+    let exit = tokio::task::spawn_blocking(move || ffmpeg.wait());
+    assert!(exit.await.unwrap().unwrap().success());
+    wait_state(&router, "soop", "refused").await;
+    assert_eq!(sink.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(sink.attempts(), 0);
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verdict_follows_the_stream_while_publishing() {
+    let sink = RecordingSink::start().await;
+    let router = start_outer("", &[destination("soop", &sink.url(), "keyint_s = 2.0")]).await;
+    // Its keyframe interval of a second shows only after the publish starts.
+    let _stream = stream(&router, 1000).await;
+    let status = wait_for(
+        router.api_addr,
+        |s| dest(s, "soop")["verdict"]["level"] == "warn",
+        TIMEOUT,
+    )
+    .await;
+    let soop = dest(&status, "soop");
+    assert_eq!(soop["state"], "publishing");
+    assert_eq!(
+        soop["verdict"]["messages"],
+        serde_json::json!(["keyframe interval 1.0s, soop expects 2.0s"])
+    );
+    assert_eq!(sink.attempts(), 1);
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn null_shows_preset_verdicts() {
+    let router = start_null_router("grace_ms = 0", "").await;
+    let mut publisher = publisher(&router).await;
+    let metadata = Amf0Value::Object(vec![("videodatarate".into(), Amf0Value::Number(7000.0))]);
+    let values = [Amf0Value::String("onMetaData".into()), metadata];
+    send_stream(&mut publisher, 1, 0).await;
+    publisher.session.send_data(0, amf0::encode(&values));
+    publisher.flush().await;
+    let status = wait_for(
+        router.api_addr,
+        |s| s["destinations"][0]["preset_verdicts"][1][1]["level"] == "warn",
+        TIMEOUT,
+    )
+    .await;
+    let test = &status["destinations"][0];
+    assert_eq!(
+        test["preset_verdicts"],
+        serde_json::json!([
+            ["soop", {"level": "ok", "messages": []}],
+            ["twitch", {"level": "warn", "messages":
+                ["video bitrate 7000 kbps over twitch limit 6000"]}],
+            ["youtube", {"level": "ok", "messages": []}],
+        ])
+    );
+    assert_eq!(
+        test["verdict"],
+        serde_json::json!({"level": "ok", "messages": []})
+    );
+    drop(publisher);
+    let idle = wait_state(&router, "test", "idle").await;
+    assert_eq!(idle["preset_verdicts"], Value::Null);
+    assert_eq!(idle["verdict"], Value::Null);
     router.shutdown().await;
 }
 

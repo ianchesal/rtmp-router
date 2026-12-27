@@ -16,3 +16,4 @@ pub mod secret;
 pub mod status;
 pub mod stream_info;
 mod tls;
+pub mod verdict;

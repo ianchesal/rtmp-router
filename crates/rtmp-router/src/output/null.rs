@@ -16,8 +16,11 @@ use super::OutputTask;
 use crate::config::{Destination, DestinationKind};
 use crate::hub::{HubState, Phase, SharedHub, SharedQueue, lock};
 use crate::media::{FrameKind, MediaFrame};
+use crate::presets::{CodecRules, network_presets};
 use crate::queue::QueueLimits;
 use crate::status::{DestState, REFRESH_INTERVAL, RateMeter, StatusBoard, StreamInfoView};
+use crate::stream_info::StreamInfo;
+use crate::verdict::evaluate;
 
 /// Version 1, audio and video, a 9 byte header, then the first previous-tag size.
 const FLV_HEADER: &[u8] = b"FLV\x01\x05\0\0\0\x09\0\0\0\0";
@@ -43,6 +46,7 @@ pub fn spawn_null(
     let output = NullOutput {
         name: dest.name.clone(),
         record_path,
+        rules: dest.rules.clone(),
         hub,
         hub_rx,
         queue,
@@ -62,6 +66,7 @@ pub fn spawn_null(
 struct NullOutput {
     name: String,
     record_path: Option<PathBuf>,
+    rules: CodecRules,
     hub: SharedHub,
     hub_rx: watch::Receiver<HubState>,
     queue: Arc<SharedQueue>,
@@ -164,6 +169,8 @@ impl NullOutput {
             s.dropped_frames = dropped;
             s.bytes_sent = self.bytes_sent;
             s.detected = None;
+            s.verdict = None;
+            s.preset_verdicts = None;
         });
         tracing::info!(destination = %self.name, "null output stopped");
     }
@@ -204,7 +211,9 @@ impl NullOutput {
             (queue.span_ms(), queue.bytes())
         };
         let dropped = self.queue.dropped.load(Ordering::Relaxed);
-        let detected = StreamInfoView::from(&self.hub_rx.borrow().info);
+        let info = self.hub_rx.borrow().info.clone();
+        self.judge(&info);
+        let detected = StreamInfoView::from(&info);
         self.status.update(&self.name, |s| {
             s.state = DestState::Publishing;
             s.video_kbps = video_kbps;
@@ -216,6 +225,21 @@ impl NullOutput {
             s.bytes_sent = self.bytes_sent;
             s.detected = Some(detected);
         });
+    }
+
+    /// Shows how this destination, and each network preset, judge the stream.
+    fn judge(&self, info: &StreamInfo) {
+        let verdict = evaluate(info, &self.rules, &self.name);
+        self.status.set_verdict(&self.name, verdict, info);
+        let presets = network_presets()
+            .iter()
+            .map(|p| {
+                let verdict = evaluate(info, &(p.rules)(), p.name);
+                (p.name.to_owned(), verdict.view())
+            })
+            .collect();
+        self.status
+            .update(&self.name, |s| s.preset_verdicts = Some(presets));
     }
 
     /// Replaces any earlier recording.

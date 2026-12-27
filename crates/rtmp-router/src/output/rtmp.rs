@@ -29,11 +29,13 @@ use crate::backoff::Backoff;
 use crate::config::{Destination, DestinationKind};
 use crate::hub::{HubState, Phase, SharedHub, SharedQueue, lock};
 use crate::media::{FrameKind, MediaFrame};
+use crate::presets::CodecRules;
 use crate::queue::QueueLimits;
 use crate::secret::Secret;
 use crate::status::{DestState, REFRESH_INTERVAL, RateMeter, StatusBoard, StreamInfoView};
 use crate::stream_info::StreamInfo;
 use crate::tls;
+use crate::verdict::{Verdict, evaluate};
 
 const OUT_CHUNK_SIZE: u32 = 4096;
 const READ_BUFFER: usize = 16 * 1024;
@@ -82,6 +84,7 @@ fn spawn_with(
         tls: target.tls.then(connector),
         target: target.clone(),
         key: key.clone(),
+        rules: dest.rules.clone(),
         stall_limit: Duration::from_millis(dest.limits.stall_reconnect_ms),
         max_publish_failures: dest.limits.max_publish_failures,
         hub,
@@ -189,6 +192,7 @@ struct RtmpOutput {
     name: String,
     target: RtmpTarget,
     key: Secret,
+    rules: CodecRules,
     /// Set for RTMPS.
     tls: Option<TlsConnector>,
     stall_limit: Duration,
@@ -216,6 +220,18 @@ impl RtmpOutput {
             let Some((generation, info)) = stream else {
                 break;
             };
+            if let Verdict::Refused(reason) = self.judge(&info) {
+                tracing::warn!(destination = %self.name, %reason, "output refused");
+                self.retrying = false;
+                self.show_offline(DestState::Refused, None);
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = stream_over(self.hub_rx.clone(), generation) => {}
+                }
+                self.show_offline(DestState::Connecting, None);
+                continue;
+            }
             self.show_attempt();
             match self.attempt(generation, &info, &cancel).await {
                 End::Cancelled => break,
@@ -266,6 +282,13 @@ impl RtmpOutput {
             }
             self.hub_rx.changed().await.ok()?;
         }
+    }
+
+    /// Judges the stream, and shows the verdict.
+    fn judge(&self, info: &StreamInfo) -> Verdict {
+        let verdict = evaluate(info, &self.rules, &self.name);
+        self.status.set_verdict(&self.name, verdict.clone(), info);
+        verdict
     }
 
     /// Connects and publishes until something ends it.
@@ -593,7 +616,9 @@ impl RtmpOutput {
                 let queue = lock(&self.queue.queue);
                 (queue.span_ms(), queue.bytes())
             };
-            let detected = StreamInfoView::from(&self.hub_rx.borrow().info);
+            let info = self.hub_rx.borrow().info.clone();
+            self.judge(&info);
+            let detected = StreamInfoView::from(&info);
             self.status.update(&self.name, |s| {
                 s.video_kbps = video_kbps;
                 s.audio_kbps = audio_kbps;
@@ -656,6 +681,10 @@ impl RtmpOutput {
             s.dropped_frames = self.queue.dropped.load(Ordering::Relaxed);
             s.bytes_sent = self.bytes_sent.load(Ordering::Relaxed);
             s.detected = None;
+            // There is no stream to have a verdict on.
+            if matches!(state, DestState::Idle | DestState::Connecting) {
+                s.verdict = None;
+            }
             if error.is_some() {
                 s.last_error = error;
             }

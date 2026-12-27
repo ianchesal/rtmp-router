@@ -8,7 +8,10 @@ use serde::Serialize;
 
 use crate::config::Destination;
 use crate::stream_info::StreamInfo;
+use crate::verdict::Verdict;
 
+/// Twitch's video limit. Without transcoding it holds for every destination.
+const TWITCH_CAP_KBPS: u32 = 6000;
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// How often the ingest and the outputs refresh what they report.
@@ -148,18 +151,28 @@ pub struct StatusReport {
 
 /// The current status. Clones share it.
 #[derive(Clone)]
-pub struct StatusBoard(Arc<RwLock<StatusReport>>);
+pub struct StatusBoard {
+    report: Arc<RwLock<StatusReport>>,
+    /// An enabled destination uses the twitch preset.
+    to_twitch: bool,
+}
 
 impl StatusBoard {
     pub fn new(destinations: &[Destination]) -> StatusBoard {
-        StatusBoard(Arc::new(RwLock::new(StatusReport {
+        let report = StatusReport {
             ingest: IngestStatus::without_publisher(IngestState::Idle),
             destinations: destinations.iter().map(DestStatus::new).collect(),
-        })))
+        };
+        StatusBoard {
+            report: Arc::new(RwLock::new(report)),
+            to_twitch: destinations
+                .iter()
+                .any(|d| d.enabled && d.preset == "twitch"),
+        }
     }
 
     pub fn report(&self) -> StatusReport {
-        self.0
+        self.report
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -167,14 +180,35 @@ impl StatusBoard {
 
     /// Does nothing if there is no destination called `name`.
     pub fn update(&self, name: &str, change: impl FnOnce(&mut DestStatus)) {
-        let mut report = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut report = self.report.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(dest) = report.destinations.iter_mut().find(|d| d.name == name) {
             change(dest);
         }
     }
 
+    /// Shows how the destination called `name` judges the stream, noting Twitch's
+    /// cap on those which don't go to Twitch.
+    pub fn set_verdict(&self, name: &str, verdict: Verdict, info: &StreamInfo) {
+        let over_cap = self.to_twitch
+            && info
+                .video_kbps
+                .is_some_and(|kbps| kbps > f64::from(TWITCH_CAP_KBPS));
+        self.update(name, |dest| {
+            let mut view = verdict.view();
+            if over_cap && dest.preset != "twitch" {
+                view.messages.push(format!(
+                    "stream capped by twitch at {TWITCH_CAP_KBPS} kbps (no transcoding)"
+                ));
+                if view.level == VerdictLevel::Ok {
+                    view.level = VerdictLevel::Warn;
+                }
+            }
+            dest.verdict = Some(view);
+        });
+    }
+
     pub fn update_ingest(&self, change: impl FnOnce(&mut IngestStatus)) {
-        let mut report = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut report = self.report.write().unwrap_or_else(PoisonError::into_inner);
         change(&mut report.ingest);
     }
 }
@@ -216,6 +250,8 @@ impl RateMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::verdict::Verdict;
 
     #[test]
     fn rate_meter_covers_the_last_second() {
@@ -232,6 +268,44 @@ mod tests {
         // Falls to nothing once frames stop.
         assert_eq!(meter.fps(at(2480)), 12.0);
         assert_eq!((meter.kbps(at(3000)), meter.fps(at(3000))), (0.0, 0.0));
+    }
+
+    #[test]
+    fn an_enabled_twitch_destination_caps_the_others() {
+        let toml = |twitch_enabled| {
+            format!(
+                "[ingest]\nkey_env = \"K\"\n\
+                 [[destination]]\nname = \"tv\"\npreset = \"twitch\"\n\
+                 server = \"us-east-ohio\"\nkey_env = \"K\"\nenabled = {twitch_enabled}\n\
+                 [[destination]]\nname = \"test\"\npreset = \"null\"\n"
+            )
+        };
+        let messages = |twitch_enabled, name: &str, video_kbps| {
+            let env = |_: &str| Some("test-key".into());
+            let config = Config::from_toml_str(&toml(twitch_enabled), &env).unwrap();
+            let status = StatusBoard::new(&config.destinations);
+            let info = StreamInfo {
+                video_kbps: Some(video_kbps),
+                ..StreamInfo::default()
+            };
+            status.set_verdict(name, Verdict::Ok, &info);
+            let report = status.report();
+            let dest = report.destinations.into_iter().find(|d| d.name == name);
+            dest.unwrap().verdict.unwrap()
+        };
+        let capped = messages(true, "test", 6001.0);
+        assert_eq!(capped.level, VerdictLevel::Warn);
+        assert_eq!(
+            capped.messages,
+            ["stream capped by twitch at 6000 kbps (no transcoding)"]
+        );
+        for untouched in [
+            messages(true, "test", 6000.0),
+            messages(true, "tv", 9000.0),
+            messages(false, "test", 9000.0),
+        ] {
+            assert_eq!(untouched, Verdict::Ok.view());
+        }
     }
 
     #[test]
