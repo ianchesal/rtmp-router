@@ -5,8 +5,8 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -16,13 +16,12 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::IngestConfig;
-use crate::hub::{HubState, Phase, SharedHub, lock};
+use crate::hub::{Hub, SharedHub, lock};
 use crate::secret::Secret;
 use crate::status::{IngestState, IngestStatus, REFRESH_INTERVAL, RateMeter, StatusBoard};
 
@@ -35,15 +34,24 @@ const REJECT_CODE: &str = "NetStream.Publish.BadName";
 pub struct Ingest {
     pub cfg: IngestConfig,
     pub hub: SharedHub,
-    pub hub_rx: watch::Receiver<HubState>,
     pub status: StatusBoard,
     /// Where to write the raw inbound bytes of each connection.
     pub capture_dir: Option<PathBuf>,
     pub cancel: CancellationToken,
     /// Holds the connections and the grace timers.
     pub tasks: TaskTracker,
-    /// Publishes started. Lets a grace timer tell whether it is out of date.
+    /// Publishes started, counted under the hub's lock. Lets a grace timer, or
+    /// a publish which has been taken over, tell that it is out of date.
     pub publishes: AtomicU64,
+    /// The live publisher, if any. Locked only while holding the hub.
+    pub live: Mutex<Option<LivePublisher>>,
+}
+
+/// What it takes to replace a publisher.
+pub struct LivePublisher {
+    remote: SocketAddr,
+    /// Closes its connection.
+    cancel: CancellationToken,
 }
 
 impl Ingest {
@@ -69,13 +77,20 @@ impl Ingest {
 
     async fn connection(self: Arc<Self>, stream: TcpStream, remote: SocketAddr) {
         tracing::info!(%remote, "ingest connection opened");
+        let taken_over = CancellationToken::new();
         let connection = Connection {
             session: ServerSession::new(OUT_CHUNK_SIZE),
             remote,
+            taken_over: taken_over.clone(),
             publish: None,
             ingest: self,
         };
-        match connection.run(stream).await {
+        // Dropping the run closes the socket, however it is blocked.
+        let outcome = tokio::select! {
+            () = taken_over.cancelled() => Ok(()),
+            outcome = connection.run(stream) => outcome,
+        };
+        match outcome {
             Ok(()) => tracing::info!(%remote, "ingest connection closed"),
             Err(error) => {
                 tracing::warn!(%remote, error = format!("{error:#}"), "ingest connection failed");
@@ -83,25 +98,38 @@ impl Ingest {
         }
     }
 
-    /// `None` if there is a live publisher already.
-    fn start_publish(self: &Arc<Self>, remote: SocketAddr) -> Option<Publish> {
+    /// Takes over from the live publisher, if there is one.
+    fn start_publish(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        taken_over: CancellationToken,
+    ) -> Publish {
         let mut hub = lock(&self.hub);
-        if self.hub_rx.borrow().phase == Phase::Live {
-            return None;
+        let new = LivePublisher {
+            remote,
+            cancel: taken_over,
+        };
+        if let Some(old) = lock(&self.live).replace(new) {
+            tracing::info!("ingest takeover from {} by {remote}", old.remote);
+            old.cancel.cancel();
+            // To the hub it is a reconnect within the grace period.
+            hub.publish_end();
         }
-        self.publishes.fetch_add(1, Ordering::Relaxed);
+        let id = self.publishes.fetch_add(1, Ordering::Relaxed) + 1;
         hub.publish_start();
         self.status.update_ingest(|s| {
-            s.state = IngestState::Live;
+            *s = IngestStatus::without_publisher(IngestState::Live);
             s.remote = Some(remote.to_string());
         });
-        Some(Publish {
+        Publish {
             ingest: Arc::clone(self),
+            id,
             runtime: Handle::current(),
+            last_media: Instant::now(),
             wait: HeaderWait::NoMedia,
             video: RateMeter::default(),
             audio: RateMeter::default(),
-        })
+        }
     }
 
     async fn expire_grace(self: Arc<Self>, publish: u64) {
@@ -128,18 +156,35 @@ enum HeaderWait {
     Over,
 }
 
-/// An accepted publish. Dropping it, even in a panic, starts the grace period.
+/// An accepted publish. Dropping it, even in a panic, starts the grace period,
+/// unless another has taken over.
 struct Publish {
     ingest: Arc<Ingest>,
+    /// Its number in `Ingest::publishes`.
+    id: u64,
     /// Kept because a drop may happen outside the runtime's context.
     runtime: Handle,
+    /// When audio or video last arrived, or else when the publish started.
+    last_media: Instant,
     wait: HeaderWait,
     video: RateMeter,
     audio: RateMeter,
 }
 
 impl Publish {
+    /// `None` once another publisher has taken over: the stream is no longer
+    /// this one's to touch.
+    fn hub(&self) -> Option<MutexGuard<'_, Hub>> {
+        let hub = lock(&self.ingest.hub);
+        (self.ingest.publishes.load(Ordering::Relaxed) == self.id).then_some(hub)
+    }
+
+    fn idle_deadline(&self) -> Instant {
+        self.last_media + Duration::from_millis(self.ingest.cfg.idle_timeout_ms)
+    }
+
     fn on_media(&mut self) {
+        self.last_media = Instant::now();
         if matches!(self.wait, HeaderWait::NoMedia) {
             let wait = Duration::from_millis(self.ingest.cfg.seq_header_wait_ms);
             self.wait = HeaderWait::Until(Instant::now() + wait);
@@ -155,29 +200,35 @@ impl Publish {
 
     fn end_header_wait(&mut self) {
         self.wait = HeaderWait::Over;
-        lock(&self.ingest.hub).mark_ready();
+        if let Some(mut hub) = self.hub() {
+            hub.mark_ready();
+        }
     }
 
     fn refresh_status(&mut self) {
         let now = std::time::Instant::now();
         let (video_kbps, audio_kbps) = (self.video.kbps(now), self.audio.kbps(now));
-        self.ingest.status.update_ingest(|s| {
-            s.video_kbps = video_kbps;
-            s.audio_kbps = audio_kbps;
-        });
+        if let Some(_hub) = self.hub() {
+            self.ingest.status.update_ingest(|s| {
+                s.video_kbps = video_kbps;
+                s.audio_kbps = audio_kbps;
+            });
+        }
     }
 }
 
 impl Drop for Publish {
     fn drop(&mut self) {
+        let Some(mut hub) = self.hub() else {
+            return;
+        };
         let ingest = &self.ingest;
-        let mut hub = lock(&ingest.hub);
+        lock(&ingest.live).take();
         hub.publish_end();
         ingest
             .status
             .update_ingest(|s| *s = IngestStatus::without_publisher(IngestState::Grace));
-        let publish = ingest.publishes.load(Ordering::Relaxed);
-        let timer = Arc::clone(ingest).expire_grace(publish);
+        let timer = Arc::clone(ingest).expire_grace(self.id);
         ingest.tasks.spawn_on(timer, &self.runtime);
         tracing::info!(grace_ms = ingest.cfg.grace_ms, "ingest publish ended");
     }
@@ -192,6 +243,8 @@ struct Connection {
     ingest: Arc<Ingest>,
     session: ServerSession,
     remote: SocketAddr,
+    /// Cancelled when another publisher takes over from this one.
+    taken_over: CancellationToken,
     publish: Option<Publish>,
 }
 
@@ -207,6 +260,7 @@ impl Connection {
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let deadline = self.publish.as_ref().and_then(Publish::header_deadline);
+            let idle = self.publish.as_ref().map(Publish::idle_deadline);
             let n = tokio::select! {
                 () = self.ingest.cancel.cancelled() => return Ok(()),
                 read = stream.read(&mut buf) => read.context("read failed")?,
@@ -215,6 +269,10 @@ impl Connection {
                         publish.end_header_wait();
                     }
                     continue;
+                }
+                () = sleep_until(idle.unwrap_or_else(Instant::now)), if idle.is_some() => {
+                    tracing::warn!(remote = %self.remote, "ingest idle timeout");
+                    return Ok(());
                 }
                 _ = refresh.tick() => {
                     if let Some(publish) = &mut self.publish {
@@ -269,20 +327,33 @@ impl Connection {
         let Some(publish) = &mut self.publish else {
             return Ok(Next::Continue);
         };
-        let hub = &self.ingest.hub;
+        if matches!(event, ServerEvent::Unpublished) {
+            self.publish = None;
+            return Ok(Next::Continue);
+        }
+        if matches!(event, ServerEvent::Audio { .. } | ServerEvent::Video { .. }) {
+            publish.on_media();
+        }
+        let Some(mut hub) = publish.hub() else {
+            return Ok(Next::Continue);
+        };
         let now = std::time::Instant::now();
         match event {
-            ServerEvent::PublishRequested { .. } => {}
-            ServerEvent::Metadata { values } => lock(hub).on_metadata(&values),
+            // Both handled above.
+            ServerEvent::PublishRequested { .. } | ServerEvent::Unpublished => {}
+            ServerEvent::Metadata { values } => hub.on_metadata(&values),
             ServerEvent::Audio { timestamp, payload } => {
-                publish.on_media();
-                publish.audio.add(now, payload.len());
-                lock(hub).on_audio(timestamp, payload);
+                let len = payload.len();
+                hub.on_audio(timestamp, payload);
+                drop(hub);
+                publish.audio.add(now, len);
             }
             ServerEvent::Video { timestamp, payload } => {
-                publish.on_media();
-                publish.video.add(now, payload.len());
-                match lock(hub).on_video(timestamp, payload) {
+                let len = payload.len();
+                let result = hub.on_video(timestamp, payload);
+                drop(hub);
+                publish.video.add(now, len);
+                match result {
                     Ok(()) => {}
                     Err(FlvError::Multitrack) => bail!(
                         "multitrack (Enhanced Broadcasting) is not supported; disable it in OBS"
@@ -291,7 +362,6 @@ impl Connection {
                     Err(FlvError::Empty | FlvError::Truncated) => {}
                 }
             }
-            ServerEvent::Unpublished => self.publish = None,
         }
         Ok(Next::Continue)
     }
@@ -299,22 +369,21 @@ impl Connection {
     fn publish_requested(&mut self, app: &str, stream_key: String) -> Next {
         let remote = self.remote;
         let cfg = &self.ingest.cfg;
-        // A key pasted into the server URL would arrive as part of the app.
-        let shown_app = app.replace(cfg.key.expose(), "[redacted]");
+        // Never logged: a key pasted into the server URL arrives as part of it.
         let refusal = if app != cfg.app {
             "unknown app"
         } else if Secret::new(stream_key) != cfg.key {
             "wrong stream key"
         } else {
-            self.publish = self.ingest.start_publish(remote);
-            if self.publish.is_some() {
-                self.session.accept_publish();
-                tracing::info!(%remote, app = ?shown_app, "ingest publish started");
-                return Next::Continue;
-            }
-            "another publisher is live"
+            // A second publish on one connection replaces the first.
+            self.publish = None;
+            let taken_over = self.taken_over.clone();
+            self.publish = Some(self.ingest.start_publish(remote, taken_over));
+            self.session.accept_publish();
+            tracing::info!(%remote, app = ?cfg.app, "ingest publish started");
+            return Next::Continue;
         };
-        tracing::warn!(%remote, app = ?shown_app, reason = refusal, "ingest publish rejected");
+        tracing::warn!(%remote, reason = refusal, "ingest publish rejected");
         self.session.reject_publish(REJECT_CODE, refusal);
         Next::Close
     }

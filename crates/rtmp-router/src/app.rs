@@ -77,12 +77,12 @@ pub async fn start(cfg: Config, opts: StartOptions) -> anyhow::Result<RouterHand
     let ingest = Arc::new(Ingest {
         cfg: cfg.ingest,
         hub,
-        hub_rx,
         status: status.clone(),
         capture_dir: opts.capture_dir,
         cancel: cancel.clone(),
         tasks: tasks.clone(),
         publishes: AtomicU64::new(0),
+        live: Mutex::default(),
     });
     tasks.spawn(ingest.serve(ingest_listener));
 

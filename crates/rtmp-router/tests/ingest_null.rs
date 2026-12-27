@@ -269,21 +269,6 @@ async fn unauthenticated_metadata_is_ignored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn second_publisher_is_rejected_while_live() {
-    let router = start_null_router("", "").await;
-    let first = Publisher::connect(router.ingest_addr, "live", INGEST_KEY)
-        .await
-        .unwrap();
-    let second = Publisher::connect(router.ingest_addr, "live", INGEST_KEY).await;
-    assert_eq!(second.err().unwrap(), "NetStream.Publish.BadName");
-    let status = status(router.api_addr).await;
-    assert_eq!(status["ingest"]["state"], "live");
-    let remote = first.stream.local_addr().unwrap().to_string();
-    assert_eq!(status["ingest"]["remote"], remote);
-    router.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn capture_holds_the_inbound_bytes() {
     let dir = tmp_path("capture");
     let toml = null_config("", "");
