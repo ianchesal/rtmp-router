@@ -364,7 +364,7 @@ open on the LAN could otherwise use the API. Clients which send no `Origin`, suc
 
 | Method / path | Purpose |
 |---|---|
-| `GET /` | Status page: one static HTML file built into the binary (`include_str!`). No frontend build step. It polls `/api/status` every second. It highlights dropped frames, reconnects and a queue of 1s or more, and dims itself while the router cannot be reached. On narrow screens each destination is a block instead of a table row. |
+| `GET /` | Status page: one static HTML file built into the binary (`include_str!`). No frontend build step. It polls `/api/status` every second. It is always dark. It highlights dropped frames, reconnects and a queue of 1s or more, and dims itself while the router cannot be reached. On narrow screens each destination is a block instead of a table row. |
 | `GET /api/status` | JSON: ingest state (idle / live / grace), plus per destination: state (`idle`, `connecting`, `publishing`, `reconnecting`, `disabled`, `refused`, `failed`), bitrate (averaged over 10s, so that keyframes don't make it swing) and frame rate (over 1s), queue span and bytes, dropped frames, reconnect count, last error and codec verdict |
 | `POST /api/destinations/{name}/enable` / `disable` | Runtime-only toggle. Disabling cleanly unpublishes the output. Enabling a `failed` destination clears its failure count and retries. |
 | `POST /api/reload` | Reread `config.toml` and diff it against the running config per destination. See below. |
