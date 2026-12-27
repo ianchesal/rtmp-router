@@ -6,12 +6,16 @@ use bytes::Bytes;
 
 use super::{Link, SessionError, WINDOW, object, protocol, string};
 use crate::amf0::{self, Amf0Value};
+use crate::chunk::MAX_MESSAGE_LEN;
 use crate::handshake::ServerHandshake;
 use crate::message::{Command, Message, UserControl};
 
 const LIMIT_DYNAMIC: u8 = 2;
 /// The only message stream handed out by `createStream`.
 const STREAM_ID: u32 = 1;
+/// Longest message to accept until a publish is, by when the peer has sent only
+/// commands.
+const MAX_LEN_BEFORE_PUBLISH: u32 = 64 * 1024;
 
 #[derive(Clone, PartialEq)]
 pub enum ServerEvent {
@@ -86,9 +90,11 @@ pub struct ServerSession {
 
 impl ServerSession {
     pub fn new(out_chunk_size: u32) -> Self {
+        let mut link = Link::new();
+        link.decoder.set_max_message_len(MAX_LEN_BEFORE_PUBLISH);
         Self {
             state: State::Handshake(ServerHandshake::new()),
-            link: Link::new(),
+            link,
             out_chunk_size,
             app: None,
             #[cfg(test)]
@@ -143,6 +149,7 @@ impl ServerSession {
             return;
         };
         self.state = State::Publishing;
+        self.link.decoder.set_max_message_len(MAX_MESSAGE_LEN);
         self.link
             .send(Message::UserControl(UserControl::StreamBegin(stream_id)));
         self.send_status(stream_id, "status", "NetStream.Publish.Start", "publishing");
@@ -162,8 +169,9 @@ impl ServerSession {
         match msg {
             Message::Command { stream_id, cmd } => self.command(stream_id, cmd, events)?,
             // Metadata the peer sent in a form we cannot read is not worth
-            // dropping the stream over.
-            Message::Data { payload, .. } => {
+            // dropping the stream over. Decoded only for a publisher, as it can
+            // take up many times its size.
+            Message::Data { payload, .. } if publishing => {
                 if let Ok(values) = amf0::decode_all(&payload) {
                     events.extend(metadata(values));
                 }
@@ -608,6 +616,30 @@ mod tests {
             payload: Bytes::from_static(&[0xff]),
         };
         assert!(client.send(garbage).is_empty());
+    }
+
+    #[test]
+    fn data_before_accept_ignored() {
+        let mut client = Client::connected();
+        let metadata = [string("onMetaData"), Amf0Value::Object(vec![])];
+        assert!(client.send(data(&metadata)).is_empty());
+        client.send(publish("abc"));
+        assert!(client.send(data(&metadata)).is_empty());
+        client.session.accept_publish();
+        assert_eq!(client.send(data(&metadata)).len(), 1);
+    }
+
+    #[test]
+    fn long_messages_need_an_accepted_publish() {
+        let mut client = Client::connected();
+        assert!(client.send(video(0, 64 * 1024)).is_empty());
+        let wire = client.wire(video(0, 64 * 1024 + 1));
+        assert_eq!(
+            client.session.feed(&wire).unwrap_err(),
+            SessionError::Chunk(ChunkError::MessageTooLarge(64 * 1024 + 1))
+        );
+        let mut client = Client::publishing();
+        assert_eq!(client.send(video(0, 10 << 20)).len(), 1);
     }
 
     #[test]

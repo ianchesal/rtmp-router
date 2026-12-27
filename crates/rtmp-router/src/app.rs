@@ -16,7 +16,7 @@ use tokio_util::task::TaskTracker;
 use crate::api;
 use crate::config::{Config, Destination};
 use crate::hub::{Hub, HubState, SharedHub};
-use crate::ingest::Ingest;
+use crate::ingest::{Ingest, IngestLimits};
 use crate::output::{self, OutputTask};
 use crate::reload::{self, ReloadPlan};
 use crate::status::{DestState, StatusBoard};
@@ -86,6 +86,7 @@ pub async fn start(cfg: Config, opts: StartOptions) -> anyhow::Result<RouterHand
 
     let ingest = Arc::new(Ingest {
         cfg: cfg.ingest,
+        limits: IngestLimits::default(),
         hub,
         status: status.clone(),
         capture_dir: opts.capture_dir,

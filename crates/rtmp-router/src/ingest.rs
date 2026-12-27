@@ -16,7 +16,8 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -31,8 +32,28 @@ const READ_BUFFER: usize = 64 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const REJECT_CODE: &str = "NetStream.Publish.BadName";
 
+/// What a peer may use up before it has shown the key.
+pub struct IngestLimits {
+    /// How long a connection may go without an accepted publish.
+    pub publish_timeout: Duration,
+    /// For writing the replies to what one read brought in.
+    pub reply_timeout: Duration,
+    pub max_connections: usize,
+}
+
+impl Default for IngestLimits {
+    fn default() -> IngestLimits {
+        IngestLimits {
+            publish_timeout: Duration::from_secs(10),
+            reply_timeout: Duration::from_secs(5),
+            max_connections: 16,
+        }
+    }
+}
+
 pub struct Ingest {
     pub cfg: IngestConfig,
+    pub limits: IngestLimits,
     pub hub: SharedHub,
     pub status: StatusBoard,
     /// Where to write the raw inbound bytes of each connection.
@@ -57,6 +78,7 @@ pub struct LivePublisher {
 impl Ingest {
     /// Accepts connections until cancelled.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        let slots = Arc::new(Semaphore::new(self.limits.max_connections));
         loop {
             let accepted = tokio::select! {
                 () = self.cancel.cancelled() => return,
@@ -64,8 +86,15 @@ impl Ingest {
             };
             match accepted {
                 Ok((stream, remote)) => {
-                    self.tasks
-                        .spawn(Arc::clone(&self).connection(stream, remote));
+                    let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                        tracing::warn!(%remote, "too many ingest connections, closing this one");
+                        continue;
+                    };
+                    let connection = Arc::clone(&self).connection(stream, remote);
+                    self.tasks.spawn(async move {
+                        connection.await;
+                        drop(slot);
+                    });
                 }
                 Err(error) => {
                     tracing::warn!(%error, "ingest accept failed");
@@ -83,6 +112,7 @@ impl Ingest {
             remote,
             taken_over: taken_over.clone(),
             publish: None,
+            unpublished_since: Instant::now(),
             ingest: self,
         };
         // Dropping the run closes the socket, however it is blocked.
@@ -246,6 +276,8 @@ struct Connection {
     /// Cancelled when another publisher takes over from this one.
     taken_over: CancellationToken,
     publish: Option<Publish>,
+    /// When the connection opened, or its last publish ended.
+    unpublished_since: Instant,
 }
 
 impl Connection {
@@ -261,6 +293,7 @@ impl Connection {
         loop {
             let deadline = self.publish.as_ref().and_then(Publish::header_deadline);
             let idle = self.publish.as_ref().map(Publish::idle_deadline);
+            let publish_by = self.unpublished_since + self.ingest.limits.publish_timeout;
             let n = tokio::select! {
                 () = self.ingest.cancel.cancelled() => return Ok(()),
                 read = stream.read(&mut buf) => read.context("read failed")?,
@@ -272,6 +305,10 @@ impl Connection {
                 }
                 () = sleep_until(idle.unwrap_or_else(Instant::now)), if idle.is_some() => {
                     tracing::warn!(remote = %self.remote, "ingest idle timeout");
+                    return Ok(());
+                }
+                () = sleep_until(publish_by), if self.publish.is_none() => {
+                    tracing::warn!(remote = %self.remote, "no publish in time");
                     return Ok(());
                 }
                 _ = refresh.tick() => {
@@ -308,9 +345,17 @@ impl Connection {
                 // handle what was read along with it.
                 events = self.session.feed(&[])?;
             }
-            for chunk in self.session.drain_output() {
-                stream.write_all(&chunk).await.context("write failed")?;
-            }
+            let replies = async {
+                for chunk in self.session.drain_output() {
+                    stream.write_all(&chunk).await?;
+                }
+                io::Result::Ok(())
+            };
+            // No other deadline is watched meanwhile.
+            timeout(self.ingest.limits.reply_timeout, replies)
+                .await
+                .context("the peer does not read its replies")?
+                .context("write failed")?;
             if matches!(next, Next::Close) {
                 // Best effort: the publisher may have closed already.
                 let _ = stream.shutdown().await;
@@ -323,12 +368,12 @@ impl Connection {
         if let ServerEvent::PublishRequested { app, stream_key } = event {
             return Ok(self.publish_requested(&app, stream_key));
         }
-        // The session reports metadata even from a peer that is not publishing.
         let Some(publish) = &mut self.publish else {
             return Ok(Next::Continue);
         };
         if matches!(event, ServerEvent::Unpublished) {
             self.publish = None;
+            self.unpublished_since = Instant::now();
             return Ok(Next::Continue);
         }
         if matches!(event, ServerEvent::Audio { .. } | ServerEvent::Video { .. }) {
@@ -406,5 +451,155 @@ async fn create_capture(dir: &Path) -> io::Result<File> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => millis += 1,
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rtmp_core::amf0::Amf0Value;
+    use rtmp_core::chunk::ChunkEncoder;
+    use rtmp_core::handshake::ClientHandshake;
+    use rtmp_core::message::{Command, Message};
+    use rtmp_core::session::{ClientConfig, ClientEvent, ClientSession};
+
+    use super::*;
+    use crate::config::Config;
+
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    async fn start(limits: IngestLimits) -> SocketAddr {
+        let toml = "[ingest]\nkey_env = \"K\"\nidle_timeout_ms = 60000\n";
+        let config = Config::from_toml_str(toml, &|_| Some("test-key".into())).unwrap();
+        let (hub, _) = Hub::new(1 << 20);
+        let ingest = Ingest {
+            cfg: config.ingest,
+            limits,
+            hub: Arc::new(Mutex::new(hub)),
+            status: StatusBoard::new(&[]),
+            capture_dir: None,
+            cancel: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            publishes: AtomicU64::new(0),
+            live: Mutex::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(Arc::new(ingest).serve(listener));
+        addr
+    }
+
+    async fn connect(addr: SocketAddr) -> TcpStream {
+        TcpStream::connect(addr).await.unwrap()
+    }
+
+    async fn shake_hands(addr: SocketAddr) -> TcpStream {
+        let mut stream = connect(addr).await;
+        let (mut handshake, c0c1) = ClientHandshake::start();
+        stream.write_all(&c0c1).await.unwrap();
+        let mut reply = [0; 1 + 1536 * 2];
+        stream.read_exact(&mut reply).await.unwrap();
+        let step = handshake.feed(&reply).unwrap();
+        stream.write_all(&step.send).await.unwrap();
+        stream
+    }
+
+    async fn publish(addr: SocketAddr) -> (TcpStream, ClientSession) {
+        let mut stream = connect(addr).await;
+        let mut session = ClientSession::new(ClientConfig {
+            app: "live".into(),
+            tc_url: format!("rtmp://{addr}/live"),
+            stream_name: "test-key".into(),
+            fourcc_list: None,
+            chunk_size: 4096,
+        });
+        let mut buf = [0; 4096];
+        loop {
+            for chunk in session.drain_output() {
+                stream.write_all(&chunk).await.unwrap();
+            }
+            let n = stream.read(&mut buf).await.unwrap();
+            let events = session.feed(&buf[..n]).unwrap();
+            if events.contains(&ClientEvent::PublishStarted) {
+                return (stream, session);
+            }
+        }
+    }
+
+    /// Whether the ingest closes the connection within `time`.
+    async fn closes_within(stream: &mut TcpStream, time: Duration) -> bool {
+        let mut buf = [0; 4096];
+        let closed = async { while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {} };
+        timeout(time, closed).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn connections_which_do_not_publish_are_closed() {
+        let addr = start(IngestLimits {
+            publish_timeout: Duration::from_millis(500),
+            ..IngestLimits::default()
+        })
+        .await;
+        let (mut publisher, mut session) = publish(addr).await;
+        let (mut silent, mut shaken) = (connect(addr).await, shake_hands(addr).await);
+        assert!(!closes_within(&mut silent, Duration::from_millis(100)).await);
+        assert!(closes_within(&mut silent, PATIENCE).await, "silent");
+        assert!(closes_within(&mut shaken, PATIENCE).await, "handshake only");
+        assert!(!closes_within(&mut publisher, Duration::from_millis(700)).await);
+        // Nor may it stay for good once its publish is over.
+        session.unpublish();
+        for chunk in session.drain_output() {
+            publisher.write_all(&chunk).await.unwrap();
+        }
+        assert!(!closes_within(&mut publisher, Duration::from_millis(100)).await);
+        assert!(closes_within(&mut publisher, PATIENCE).await, "unpublished");
+    }
+
+    #[tokio::test]
+    async fn connections_are_limited_in_number() {
+        let addr = start(IngestLimits::default()).await;
+        let mut open = Vec::new();
+        for _ in 0..16 {
+            open.push(connect(addr).await);
+        }
+        // Well before the time allowed for a publish.
+        let mut extra = connect(addr).await;
+        assert!(closes_within(&mut extra, Duration::from_secs(2)).await);
+        for stream in &mut open {
+            assert!(!closes_within(stream, Duration::from_millis(10)).await);
+        }
+        // One which leaves makes room.
+        open.pop();
+        let retried = async {
+            while closes_within(&mut connect(addr).await, Duration::from_millis(100)).await {}
+        };
+        timeout(PATIENCE, retried).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_peer_which_does_not_read_its_replies_is_cut_off() {
+        let addr = start(IngestLimits {
+            publish_timeout: Duration::from_secs(60),
+            reply_timeout: Duration::from_millis(200),
+            ..IngestLimits::default()
+        })
+        .await;
+        let mut stream = shake_hands(addr).await;
+        let unknown = Message::Command {
+            stream_id: 0,
+            cmd: Command {
+                name: "x".into(),
+                transaction_id: 1.0,
+                command_object: Amf0Value::Null,
+                args: vec![],
+            },
+        };
+        let raw = unknown.into_raw();
+        let mut encoder = ChunkEncoder::new();
+        let wire: Vec<u8> = (0..1000)
+            .flat_map(|_| encoder.encode(&raw).concat())
+            .collect();
+        // Fails once the connection is closed.
+        let flood = async { while stream.write_all(&wire).await.is_ok() {} };
+        timeout(PATIENCE, flood).await.expect("the peer is cut off");
     }
 }

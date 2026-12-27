@@ -8,6 +8,8 @@ const DEFAULT_CHUNK_SIZE: u32 = 128;
 const MAX_CHUNK_SIZE: u32 = 0x7fff_ffff;
 /// Every message is shorter than this: its length has 24 bits.
 pub const MAX_MESSAGE_LEN: u32 = 16 * 1024 * 1024;
+/// Most payload held for messages which are not complete, over all chunk streams.
+const MAX_PARTIAL_BYTES: usize = 32 * 1024 * 1024;
 /// Timestamp field value meaning "the real value follows in 4 more bytes".
 const EXTENDED: u32 = 0x00ff_ffff;
 const MAX_CSID: u32 = 65599;
@@ -31,6 +33,8 @@ pub enum ChunkError {
     Fmt3WithoutPrevious(u32),
     #[error("message of {0} bytes is too large")]
     MessageTooLarge(u32),
+    #[error("more than {MAX_PARTIAL_BYTES} bytes of unfinished messages")]
+    TooManyPartials,
 }
 
 /// What compressed headers on a chunk stream refer back to.
@@ -54,7 +58,10 @@ struct StreamState {
 pub struct ChunkDecoder {
     buf: BytesMut,
     streams: HashMap<u32, StreamState>,
+    /// Total length of every `partial` in `streams`.
+    partial_bytes: usize,
     chunk_size: u32,
+    max_message_len: u32,
     received: u64,
 }
 
@@ -69,7 +76,9 @@ impl ChunkDecoder {
         Self {
             buf: BytesMut::new(),
             streams: HashMap::new(),
+            partial_bytes: 0,
             chunk_size: DEFAULT_CHUNK_SIZE,
+            max_message_len: MAX_MESSAGE_LEN,
             received: 0,
         }
     }
@@ -97,9 +106,15 @@ impl ChunkDecoder {
         self.chunk_size = n;
     }
 
+    /// Sets the longest message to accept, at first `MAX_MESSAGE_LEN`.
+    pub fn set_max_message_len(&mut self, n: u32) {
+        self.max_message_len = n;
+    }
+
     /// Discards the partially received message on `csid`.
     pub fn abort(&mut self, csid: u32) {
         if let Some(state) = self.streams.get_mut(&csid) {
+            self.partial_bytes -= state.partial.len();
             state.partial = BytesMut::new();
         }
     }
@@ -138,7 +153,7 @@ impl ChunkDecoder {
         if fmt == 0 {
             stream_id = r.get_u32_le();
         }
-        if length > MAX_MESSAGE_LEN {
+        if length > self.max_message_len {
             return Err(ChunkError::MessageTooLarge(length));
         }
 
@@ -159,11 +174,14 @@ impl ChunkDecoder {
         }
 
         // Any header other than fmt 3 starts a new message.
-        let have = match prev {
-            Some(p) if fmt == 3 => p.partial.len(),
-            _ => 0,
-        };
+        let partial = prev.map_or(0, |p| p.partial.len());
+        let (have, replaced) = if fmt == 3 { (partial, 0) } else { (0, partial) };
         let take = (length as usize - have).min(self.chunk_size as usize);
+        // Checked before the chunk is all here, as what is here takes up space.
+        let partial_bytes = self.partial_bytes - replaced + take;
+        if partial_bytes > MAX_PARTIAL_BYTES {
+            return Err(ChunkError::TooManyPartials);
+        }
         if r.len() < take {
             return Ok(None);
         }
@@ -171,7 +189,8 @@ impl ChunkDecoder {
 
         let state = self.streams.entry(csid).or_default();
         if have == 0 {
-            state.partial.clear();
+            // Not merely cleared, which would keep its memory.
+            state.partial = BytesMut::new();
             match fmt {
                 0 => (state.timestamp, state.delta) = (field, field),
                 1 | 2 => {
@@ -189,10 +208,12 @@ impl ChunkDecoder {
         self.buf.advance(header_end);
         state.partial.extend_from_slice(&self.buf[..take]);
         self.buf.advance(take);
+        self.partial_bytes = partial_bytes;
 
         if state.partial.len() < length as usize {
             return Ok(Some(None));
         }
+        self.partial_bytes -= state.partial.len();
         Ok(Some(Some(RawMessage {
             csid,
             timestamp: state.timestamp,
@@ -538,6 +559,71 @@ mod tests {
             dec.push(&[0xc4]);
             dec.push(part);
         }
+        assert_eq!(next(&mut dec), m);
+    }
+
+    /// The first MiB of a 2 MiB message.
+    fn partial(csid: u32) -> Vec<u8> {
+        let mut enc = ChunkEncoder::new();
+        enc.set_chunk_size(1 << 20);
+        enc.encode(&msg(csid, 0, 2 << 20))[..2].concat()
+    }
+
+    #[test]
+    fn unfinished_messages_are_limited_in_total() {
+        let mut dec = ChunkDecoder::new();
+        dec.set_chunk_size(1 << 20);
+        for csid in 3..35 {
+            dec.push(&partial(csid));
+            assert_eq!(dec.next_message(), Ok(None), "{csid}");
+        }
+        // Neither of these leaves more buffered than before.
+        dec.push(&partial(3));
+        assert_eq!(dec.next_message(), Ok(None));
+        dec.abort(4);
+        dec.push(&partial(35));
+        assert_eq!(dec.next_message(), Ok(None));
+        // One more is too many, even before its payload arrives.
+        dec.push(&partial(36)[..20]);
+        assert_eq!(dec.next_message(), Err(ChunkError::TooManyPartials));
+    }
+
+    #[test]
+    fn finished_messages_do_not_count_as_partial() {
+        let mut enc = ChunkEncoder::new();
+        let mut dec = ChunkDecoder::new();
+        enc.set_chunk_size(1 << 20);
+        dec.set_chunk_size(1 << 20);
+        for i in 0..20 {
+            let m = msg(4, i, 2 << 20);
+            feed(&mut dec, &enc.encode(&m));
+            assert_eq!(next(&mut dec), m);
+        }
+    }
+
+    /// Else each chunk stream could keep a large buffer and count for little.
+    #[test]
+    fn a_restarted_message_gives_up_its_buffer() {
+        let mut dec = ChunkDecoder::new();
+        dec.set_chunk_size(1 << 20);
+        dec.push(&partial(3));
+        assert_eq!(dec.next_message(), Ok(None));
+        dec.set_chunk_size(1);
+        dec.push(&partial(3)[..13]);
+        assert_eq!(dec.next_message(), Ok(None));
+        let kept = dec.streams[&3].partial.capacity();
+        assert!(kept < 1024, "{kept}");
+    }
+
+    #[test]
+    fn message_length_limit_can_be_changed() {
+        let m = msg(4, 0, 1001);
+        let wire = ChunkEncoder::new().encode(&m).concat();
+        let mut dec = ChunkDecoder::new();
+        dec.set_max_message_len(1000);
+        dec.push(&wire);
+        assert_eq!(dec.next_message(), Err(ChunkError::MessageTooLarge(1001)));
+        dec.set_max_message_len(1001);
         assert_eq!(next(&mut dec), m);
     }
 

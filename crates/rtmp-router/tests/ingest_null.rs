@@ -222,7 +222,6 @@ async fn video_only_stream_starts_after_the_header_wait() {
     router.shutdown().await;
 }
 
-/// The session reports metadata from peers which have not shown a key.
 #[tokio::test(flavor = "multi_thread")]
 async fn unauthenticated_metadata_is_ignored() {
     let router = start_null_router("", "").await;
