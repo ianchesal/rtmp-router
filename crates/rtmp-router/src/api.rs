@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -21,7 +22,31 @@ pub(crate) fn router(control: Arc<Control>) -> Router {
         .route("/api/destinations/{name}/enable", post(enable))
         .route("/api/destinations/{name}/disable", post(disable))
         .route("/api/reload", post(reload))
+        .layer(middleware::from_fn(refuse_cross_origin))
         .with_state(control)
+}
+
+/// There is no authentication, and a browser sends a plain POST across origins
+/// without asking first. So any web page open on the LAN could change the router,
+/// were its POSTs not refused here.
+async fn refuse_cross_origin(request: Request, next: Next) -> Response {
+    if request.method() == Method::POST && !is_same_origin(request.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether every `Origin` names the host the request was sent to. Browsers always
+/// send it with a POST from another origin; curl and scripts send none.
+fn is_same_origin(headers: &HeaderMap) -> bool {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    headers.get_all(header::ORIGIN).iter().all(|origin| {
+        // `null`, and anything else without a scheme, matches no host.
+        let authority = origin.to_str().ok().and_then(|o| o.split_once("://"));
+        authority
+            .zip(host)
+            .is_some_and(|((_, authority), host)| authority.eq_ignore_ascii_case(host))
+    })
 }
 
 async fn get_status(State(control): State<Arc<Control>>) -> Json<StatusReport> {

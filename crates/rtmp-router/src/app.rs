@@ -192,10 +192,11 @@ impl Control {
                 .iter()
                 .any(|d| d.name == name && d.state == DestState::Failed)
         });
+        // What is running now, toggles included.
+        let before = state.destinations();
         for name in plan.enabled_changed.iter().chain(&plan.removed) {
             state.overrides.remove(name);
         }
-        let before = state.destinations();
         state.config.destinations = new.destinations;
 
         let mut restart: HashSet<String> =

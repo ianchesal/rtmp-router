@@ -5,6 +5,7 @@ mod common;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use common::sinks::*;
 use common::*;
@@ -20,9 +21,14 @@ const FAST_BACKOFF: &str = "backoff_initial_ms = 50\nbackoff_max_ms = 200";
 
 /// The status code and body of the reply.
 async fn http(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
+    http_with(addr, method, path, "").await
+}
+
+/// `headers` are more header lines, each ending with CRLF.
+async fn http_with(addr: SocketAddr, method: &str, path: &str, headers: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.expect("API accepts");
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n{headers}\r\n"
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
@@ -250,6 +256,74 @@ async fn reload_keeps_a_toggle_until_the_file_changes_enabled() {
     wait_state(&router, "test", "idle").await;
     let _publisher = publish(&router).await;
     wait_state(&router, "test", "publishing").await;
+    router.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_leaves_alone_an_output_the_file_catches_up_with() {
+    let sink = RecordingSink::start().await;
+    let file = ConfigFile::new("api_reload_catch_up");
+    file.write(
+        "",
+        &[file.destination("a", "custom", &sink, "enabled = false")],
+    );
+    let router = file.start().await;
+    let _publisher = publish(&router).await;
+    toggle(&router, "a", "enable").await;
+    sink.wait_seen(|c| c.len() == 1 && has_video(&c[0])).await;
+    wait_state(&router, "a", "publishing").await;
+
+    file.write(
+        "",
+        &[file.destination("a", "custom", &sink, "enabled = true")],
+    );
+    let (code, plan) = reload(&router).await;
+    assert_eq!(code, 200);
+    assert_eq!(plan["unchanged"], json!(["a"]));
+    assert_eq!(
+        dest(&status(router.api_addr).await, "a")["state"],
+        "publishing"
+    );
+    // Time for a replacement to connect, were there one.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sink.connections.load(Ordering::SeqCst), 1);
+    router.shutdown().await;
+}
+
+#[tokio::test]
+async fn posts_from_another_origin_are_refused() {
+    let file = ConfigFile::new("api_origin");
+    file.write("", &[NULL.into()]);
+    let router = file.start().await;
+    let addr = router.api_addr;
+    let disable = "/api/destinations/test/disable";
+    let before = status(addr).await;
+    // A reload which was let through would add `other`.
+    let other = NULL.replace("\"test\"", "\"other\"");
+    file.write("", &[NULL.into(), other]);
+
+    let foreign = [
+        "Origin: http://evil.example\r\n".to_owned(),
+        // The same host on another port.
+        "Origin: http://127.0.0.1:1\r\n".to_owned(),
+        "Origin: null\r\n".to_owned(),
+        format!("Origin: http://{addr}\r\nOrigin: http://evil.example\r\n"),
+    ];
+    for headers in &foreign {
+        for path in [disable, "/api/destinations/test/enable", "/api/reload"] {
+            let (code, _) = http_with(addr, "POST", path, headers).await;
+            assert_eq!(code, 403, "{path} {headers:?}");
+        }
+    }
+    assert_eq!(status(addr).await, before);
+
+    // The page's own requests, and reads from anywhere.
+    let own = format!("Origin: http://{addr}\r\n");
+    assert_eq!(http_with(addr, "POST", disable, &own).await.0, 204);
+    assert_eq!(http(addr, "POST", disable).await.0, 204);
+    assert_eq!(http_with(addr, "POST", "/api/reload", &own).await.0, 200);
+    let (code, _) = http_with(addr, "GET", "/api/status", &foreign[0]).await;
+    assert_eq!(code, 200);
     router.shutdown().await;
 }
 
