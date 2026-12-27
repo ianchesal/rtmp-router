@@ -43,7 +43,7 @@
 <table id="destinations">
   <thead>
     <tr>
-      <th>Destination</th><th>State</th><th>kbps</th><th>fps</th><th>Queue ms</th>
+      <th>Destination</th><th>State</th><th>Video / Audio kbps</th><th>fps</th><th>Queue</th>
       <th>Dropped</th><th>Reconnects</th><th></th>
     </tr>
   </thead>
@@ -80,16 +80,31 @@ function createRow(name) {
   button.type = "button";
   const detail = element("td", element("tr", body, "detail"));
   detail.colSpan = 8;
+  const detected = element("div", detail, "detected");
   const error = element("div", detail, "error");
   const verdict = element("div", detail);
   const presets = element("div", detail);
-  const row = { body, preset, state, numbers, button, error, verdict, presets };
+  const row = { body, preset, state, numbers, button, detected, error, verdict, presets };
   button.addEventListener("click", () => {
-    const action = row.disabled ? "enable" : "disable";
-    post("/api/destinations/" + encodeURIComponent(name) + "/" + action);
+    post("/api/destinations/" + encodeURIComponent(name) + "/" + row.action);
   });
   rows.set(name, row);
   return row;
+}
+
+function formatBytes(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MiB";
+  if (bytes >= 1024) return Math.round(bytes / 1024) + " KiB";
+  return bytes + " B";
+}
+
+function formatDetected(info) {
+  if (!info) return "";
+  const parts = [];
+  if (info.video) parts.push("video " + info.video);
+  if (info.audio) parts.push("audio " + info.audio);
+  if (info.keyint_s != null) parts.push("keyint " + info.keyint_s.toFixed(1) + "s");
+  return parts.length ? "Stream: " + parts.join(", ") : "";
 }
 
 function showVerdict(parent, label, verdict) {
@@ -100,18 +115,22 @@ function showVerdict(parent, label, verdict) {
 }
 
 function updateRow(row, dest) {
-  row.disabled = dest.state === "disabled";
+  const canEnable = dest.state === "disabled" || dest.state === "failed";
+  row.action = canEnable ? "enable" : "disable";
   row.preset.textContent = dest.preset;
   badge(row.state, dest.state);
   const values = [
-    Math.round(dest.video_kbps + dest.audio_kbps),
+    Math.round(dest.video_kbps) + " / " + Math.round(dest.audio_kbps),
     Math.round(dest.fps),
-    dest.queue_ms,
+    dest.queue_ms + " ms / " + formatBytes(dest.queue_bytes),
     dest.dropped_frames,
     dest.reconnects,
   ];
   values.forEach((value, i) => { row.numbers[i].textContent = value; });
-  row.button.textContent = row.disabled ? "Enable" : "Disable";
+  row.button.textContent =
+    dest.state === "disabled" ? "Enable" :
+    dest.state === "failed" ? "Retry" : "Disable";
+  row.detected.textContent = formatDetected(dest.detected);
   row.error.textContent = dest.last_error ? "Last error: " + dest.last_error : "";
   row.verdict.replaceChildren();
   if (dest.verdict) showVerdict(row.verdict, "", dest.verdict);
