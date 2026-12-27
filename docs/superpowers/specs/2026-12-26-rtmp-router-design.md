@@ -45,6 +45,7 @@ destination lets you test the OBS-to-router side without streaming to a live ser
 ```
 
 - Docker bridge networking, with 1935/tcp (ingest) and 8080/tcp (API, status page, metrics) published to the LAN.
+  The API's host port is `${RTMP_ROUTER_API_PORT:-8088}`, as 8080 is already taken on tranquility.
 - `config.toml` is mounted read-only. Destination stream keys come from a gitignored `.env` file (or Docker secrets).
 - The binary reads `--config <path>`, defaulting to `/etc/rtmp-router/config.toml`.
 
@@ -149,6 +150,20 @@ Given a destination `url` and a `key`:
    - **Idle timeout:** if no media arrives for 5s (`ingest.idle_timeout_ms`), the session is closed and the
      grace period starts. Together with takeover, this means a half-open TCP connection can never block OBS
      from reconnecting.
+   - **Limits:** a peer can use only so much before it has shown the key. These are constants, not settings.
+
+     | Limit | Value |
+     |---|---|
+     | Payload buffered for unfinished messages, per connection | 32 MiB |
+     | Message size until a publish is accepted | 64 KiB (16 MiB after) |
+     | Time without an accepted publish, from connecting or from the end of the last publish | 10s |
+     | Time to write the replies to one read | 5s |
+     | Concurrent ingest connections | 16 |
+
+     Going past one closes the connection. At the connection limit, new ones are closed as soon as they are
+     accepted, with a warning. Data messages are ignored, without decoding their AMF0, unless publishing.
+   - **Unmatchable settings** are config errors: an ingest key containing `?` (the session cuts a publisher's key
+     there), an `app` starting or ending with `/`, and `idle_timeout_ms = 0`.
 2. Each audio, video or data message becomes a `MediaFrame { kind, timestamp, is_keyframe, is_sequence_header,
    payload: Bytes }`. The payload is the FLV tag body exactly as received; the router never touches the media
    bytes.
@@ -157,12 +172,18 @@ Given a destination `url` and a `key`:
    - the latest metadata
    - a **GOP cache**: every frame since the last video keyframe. It is capped at 16 MiB
      (`gop_cache_max_bytes`). If the cap is exceeded, the cache is cleared and starts again at the next
-     keyframe, and an output connecting in the meantime waits for that keyframe.
+     keyframe, and an output connecting in the meantime waits for that keyframe: it is sent the headers and
+     audio, but no inter frames.
    - `last_ingest_ts`: the most recent timestamp ingested, across audio and video
    - `ts_offset`: the offset used for rewriting after a reconnect (see Grace period)
    - the last-ingest timestamp, used to measure output lag
 
-   The hub broadcasts each frame to every enabled output. Sending never blocks.
+   The hub broadcasts each frame to every enabled output. Sending never blocks. Two things are not forwarded:
+   - **Sequence-end tags** (legacy AVC and Enhanced RTMP). OBS sends one when it stops, and passing it on would end
+     the upstream's sequence while the stream may still resume in the grace period. The router ends the publish
+     itself.
+   - Metadata which, once re-encoded with `@setDataFrame`, no longer fits an RTMP message. It is dropped with a
+     warning.
 
 ### Output lifecycle
 
@@ -180,13 +201,16 @@ Given a destination `url` and a `key`:
 
 Each output has a queue between the hub and its socket writer. These are the definitions:
 
-- **Queue span** = timestamp of the newest queued frame minus that of the oldest.
+- **Queue span** = timestamp of the newest queued audio or video frame minus that of the oldest. This is what the
+  status shows.
+- **Video span** = the same, counting video frames only. Overflow is measured on this one: the audio kept in skip
+  mode can itself span `queue_max_ms`, so counting it would restart skipping right after every keyframe.
 - **Queue bytes** = total payload bytes queued.
 - **Write stall** = wall-clock time since the writer last finished a socket write while frames were queued.
 
 | Setting | Default | Behavior |
 |---|---|---|
-| `queue_max_ms` | 3000 | Overflow threshold on queue span |
+| `queue_max_ms` | 3000 | Overflow threshold on the queued video span. Also the most audio kept, see below |
 | `queue_max_bytes` | 8 MiB | Overflow threshold on queue bytes, so a timestamp jump can't leave the queue unbounded |
 | `stall_reconnect_ms` | 10000 | If the write stall goes past this, close the connection and reconnect, starting from the GOP cache |
 | `backoff_initial_ms` / `backoff_max_ms` | 1000 / 30000 | Exponential backoff with full jitter |
@@ -194,7 +218,7 @@ Each output has a queue between the hub and its socket writer. These are the def
 
 **Drop algorithm on overflow:**
 1. The output enters **skip-to-keyframe** mode. Incoming video frames are discarded until the next video
-   keyframe arrives.
+   keyframe arrives. An output also starts in this mode if there is no keyframe in what it is sent on connecting.
 2. When that keyframe arrives, every queued *video* frame older than it is purged, and the keyframe is queued.
 3. Audio keeps flowing during skip mode. Queued audio older than `queue_max_ms` behind the newest audio is
    purged, because stale audio is useless.
@@ -234,14 +258,15 @@ OBS's `plugins/rtmp-services/data/services.json` (read 2026-12-26).
 | Preset | Servers (`server` key → URL) | Default `server` | Video codecs | Max video / audio kbps | keyint |
 |---|---|---|---|---|---|
 | `soop` | `default` → `rtmp://stream.soop.live/app/` | `default` | h264 | 8000 / 192 | 2s |
-| `twitch` | 13 regional keys (for example `us-west`, `asia-seoul`) → `rtmp://<region>.contribute.live-video.net/app/` | none (config error if unset) | h264 | 6000 / 320 | 2s |
+| `twitch` | 13 regional keys (for example `us-west-oregon`, `asia-pacific-seoul`) → `rtmp://<region>.contribute.live-video.net/app/` | none (config error if unset) | h264 | 6000 / 320 | 2s |
 | `youtube` | `primary` → `rtmps://a.rtmps.youtube.com:443/live2`; `backup` → `rtmps://b.rtmps.youtube.com:443/live2?backup=1`; legacy `primary-rtmp` → `rtmp://a.rtmp.youtube.com/live2`; `backup-rtmp` → `rtmp://b.rtmp.youtube.com/live2?backup=1` | `primary` | h264, hevc, av1 | 51000 / 160 | 2s |
 | `null` | none (in-process sink, no network) | — | any | none | none |
 
 Audio codec for every network preset: aac.
 
-- The Twitch region key names and the full host list are copied from OBS's services.json at implementation
-  time. Twitch's global `live.twitch.tv` alias and Twitch RTMPS are **unverified**, so they aren't presets.
+- The Twitch host list is copied from OBS's services.json. Each `server` key is a slug of the OBS server name, for
+  example `us-west-oregon`. Twitch's global `live.twitch.tv` alias and Twitch RTMPS are **unverified**, so they
+  aren't presets.
   You can still point `url` at either.
 - If Twitch is a destination, every destination is effectively capped by Twitch's 6000 kbps, because there is
   no transcoding. The status page notes this.
@@ -295,7 +320,7 @@ key_env = "SOOP_STREAM_KEY"
 [[destination]]
 name = "twitch"
 preset = "twitch"
-server = "us-west"
+server = "us-west-oregon"
 key_file = "/run/secrets/twitch_key"
 
 [[destination]]
@@ -330,6 +355,9 @@ enabled = false
 
 ## Control API (port 8080, no auth)
 
+Every POST with an `Origin` header that doesn't match its `Host` gets a 403. Without authentication, any web page
+open on the LAN could otherwise use the API. Clients which send no `Origin`, such as curl, are not affected.
+
 | Method / path | Purpose |
 |---|---|
 | `GET /` | Status page: one static HTML file built into the binary (`include_str!`). No frontend build step. It polls `/api/status` every second. |
@@ -358,12 +386,17 @@ for the compose `healthcheck`, because distroless has no shell or curl.
   is affected.
 - **Publish failures:** an attempt counts as a publish failure if the TCP connection and handshake succeed but
   no `NetStream.Publish.Start` arrives. That covers an explicit rejection such as `BadName`, a close before
-  `Publish.Start`, and a 10s timeout. After `max_publish_failures` (5) failures in a row, the output goes to
-  `failed` and stops retrying, because looping on a bad key can trigger rate limits. A successful publish
-  resets the count. A `failed` output retries after an enable toggle or any reload. Network-level failures
-  (DNS, connect refused, TLS) never count toward `failed`; they keep backing off.
+  `Publish.Start`, and a 10s timeout. A publish which the server rejects or drops within 10s of its start counts
+  too, as some servers accept a bad key and only then end the stream. After `max_publish_failures` (5) failures
+  in a row, the output goes to `failed` and stops retrying, because looping on a bad key can trigger rate limits.
+  The count and the backoff reset only after a publish has stayed up for 10s. A `failed` output retries after an
+  enable toggle or any reload. Network-level failures (DNS, connect refused, TLS) never count toward `failed`;
+  they keep backing off.
 - An ingest protocol error closes the ingest connection, which starts the grace period.
-- Panics in output tasks are caught at the task boundary and handled as output errors.
+- **Output task supervision:** each output runs in a task of its own under a supervisor. If the task panics, the
+  supervisor has the hub skip the output, empties its queue, sets its last error to "output task panicked", shows it
+  as `reconnecting` and starts it again with the destination's backoff. That backoff starts over if the task had
+  run for 10s. A panic doesn't count as a publish failure.
 
 ## Testing
 
@@ -413,7 +446,7 @@ for the compose `healthcheck`, because distroless has no shell or curl.
 - Multi-stage `Dockerfile`: a `rust` builder compiles `x86_64-unknown-linux-musl`, and the final image is
   `gcr.io/distroless/static:nonroot`.
 - `compose.yaml` for tranquility:
-  - publishes 1935 and 8080
+  - publishes 1935, and the API's 8080 on host port `${RTMP_ROUTER_API_PORT:-8088}`
   - mounts `./config.toml:/etc/rtmp-router/config.toml:ro`
   - sets `env_file: .env` and `restart: unless-stopped`
   - runs `healthcheck` with `["CMD", "/rtmp-router", "healthcheck"]`
