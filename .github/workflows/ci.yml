@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.101
+        with:
+          components: rustfmt, clippy
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: No OpenSSL or aws-lc-rs in the dependency tree
+        run: |
+          for crate in openssl aws-lc-rs; do
+            if out=$(cargo tree --locked -i "$crate" 2>&1); then
+              printf '%s is a dependency:\n%s\n' "$crate" "$out"
+              exit 1
+            fi
+            # Any other failure of cargo tree must not pass as "absent".
+            grep -q 'did not match any packages' <<<"$out" || { echo "$out"; exit 1; }
+          done
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build .

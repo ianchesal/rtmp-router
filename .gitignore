@@ -3,3 +3,5 @@
 *.flv
 .claude/worktrees/
 .superpowers/
+/config.toml
+/recordings/
