@@ -15,12 +15,14 @@ const PUBLISH: f64 = 5.0;
 const FC_UNPUBLISH: f64 = 6.0;
 const DELETE_STREAM: f64 = 7.0;
 
-/// Deliberately not `Debug`: `stream_name` is the stream key.
+/// Deliberately not `Debug`: `stream_name` is the stream key, unless `app` and `tc_url` hold it.
 #[derive(Clone)]
 pub struct ClientConfig {
     pub app: String,
     pub tc_url: String,
     pub stream_name: String,
+    /// Redacted, like `stream_name`, from what the server says.
+    pub secrets: Vec<String>,
     /// Enhanced RTMP codecs to announce, such as `hvc1`.
     pub fourcc_list: Option<Vec<String>>,
     pub chunk_size: u32,
@@ -238,7 +240,8 @@ impl ClientSession {
         // The bare key too, for names that carry a query string.
         let bare = name.split_once('?').map_or(name.as_str(), |(key, _)| key);
         [name.as_str(), bare]
-            .iter()
+            .into_iter()
+            .chain(self.cfg.secrets.iter().map(String::as_str))
             .filter(|secret| !secret.is_empty())
             .fold(text.to_owned(), |text, secret| {
                 text.replace(secret, "[redacted]")
@@ -286,6 +289,7 @@ mod tests {
             app: "live".into(),
             tc_url: "rtmp://example.invalid/live".into(),
             stream_name: "s3cret".into(),
+            secrets: vec![],
             fourcc_list: None,
             chunk_size: 4096,
         }
@@ -733,5 +737,28 @@ mod tests {
     #[should_panic(expected = "before PublishStarted")]
     fn send_before_publish_panics() {
         ClientSession::new(config()).send_video(0, Bytes::new());
+    }
+
+    #[test]
+    fn secrets_in_the_url_are_redacted_from_rejections() {
+        let client = ClientSession::new(ClientConfig {
+            stream_name: String::new(),
+            secrets: vec!["p&ss".into(), "p%26ss".into()],
+            ..config()
+        });
+        let info = [(
+            "description",
+            string("bad app live?pass=p%26ss (password p&ss)"),
+        )];
+        let status = Command {
+            name: "onStatus".into(),
+            transaction_id: 0.0,
+            command_object: Amf0Value::Null,
+            args: vec![object(info.into())],
+        };
+        assert_eq!(
+            client.server_text(&status, "description"),
+            "bad app live?pass=[redacted] (password [redacted])"
+        );
     }
 }

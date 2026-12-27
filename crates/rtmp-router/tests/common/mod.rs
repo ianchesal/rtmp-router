@@ -158,6 +158,7 @@ impl Publisher {
                 app: app.into(),
                 tc_url: format!("rtmp://{addr}/{app}"),
                 stream_name: key.into(),
+                secrets: vec![],
                 fourcc_list: None,
                 chunk_size: 4096,
             }),

@@ -84,6 +84,31 @@ of the design spec, and the built-in servers are under
 [Presets](docs/superpowers/specs/2026-12-26-rtmp-router-design.md#presets). Twitch needs a regional `server`,
 such as `us-west-oregon`; an unknown name gives an error listing the valid ones.
 
+### Custom destinations
+
+Any other RTMP or RTMPS server works with the `custom` preset. Put its key in `.env` under a name of your choice,
+and name that variable in `key_env`:
+
+```toml
+[[destination]]
+name = "My server"
+preset = "custom"
+url = "rtmp://live.example.com/app"  # without the stream key
+key_env = "MY_SERVER_STREAM_KEY"
+```
+
+If the server takes the key or password as a URL parameter, as MediaMTX does, put `{key}` where it belongs. It is
+percent-encoded for you, and no separate stream key is sent:
+
+```toml
+url = "rtmp://live.example.com/obs?user=obs&pass={key}"
+```
+
+`custom` has no codec or bitrate limits of its own. Set `video_codecs`, `max_video_kbps` or `keyint_s` to get
+the same checks as the built-in presets.
+
+### Stream keys
+
 Stream keys never go in `config.toml`. Each comes from an environment variable (`key_env`) or a file
 (`key_file`). A rotated `key_file` is picked up by a reload. In the container the router runs as uid 65532,
 which must be able to read `config.toml` and any key file you mount.

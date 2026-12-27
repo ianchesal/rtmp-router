@@ -40,3 +40,12 @@ name = "youtube"
 preset = "youtube"
 key_env = "YOUTUBE_STREAM_KEY"
 enabled = false
+
+# Any other RTMP/RTMPS server:
+# [[destination]]
+# name = "My server"
+# preset = "custom"
+# url = "rtmp://live.example.com/app"
+# # Or, if the server takes the key as a URL parameter:
+# # url = "rtmp://live.example.com/obs?user=obs&pass={key}"
+# key_env = "MY_SERVER_STREAM_KEY"

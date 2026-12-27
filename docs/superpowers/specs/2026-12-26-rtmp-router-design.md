@@ -138,6 +138,10 @@ Given a destination `url` and a `key`:
   For example, `rtmps://b.rtmps.youtube.com:443/live2?backup=1` gives app `live2?backup=1`.
 - The stream name is the key.
 - `tcUrl` is the URL as configured, without the key (scheme, host, explicit port if given, path and query).
+- **`{key}` in the query string** is for servers which take the key as a URL parameter, such as MediaMTX. For
+  example, `rtmp://host/obs?user=obs&pass={key}`. The percent-encoded key replaces it in `app` and `tcUrl`, and the
+  stream name is empty. `{key}` anywhere else in the URL is a config error. The key is filled in only when
+  connecting, so the config never holds it in the URL, and it is redacted from anything the server says.
 - Unit tests cover every preset URL, including the YouTube backup.
 
 ## Data flow
@@ -337,7 +341,7 @@ enabled = false
 | `name` | string | required | Unique. Used in the API and metrics. |
 | `preset` | `soop` \| `twitch` \| `youtube` \| `null` \| `custom` | required | `custom` requires `url` |
 | `server` | string | preset default | Picks one of the preset's named servers. Unknown key = config error. |
-| `url` | string | from preset/server | Overrides the server URL completely. Not allowed with `server`. |
+| `url` | string | from preset/server | Overrides the server URL completely. Not allowed with `server`. `{key}` in its query string is replaced by the key. |
 | `key_env` / `key_file` | string | — | Exactly one is required for network presets; neither is allowed for `null` |
 | `enabled` | bool | `true` | Starting state |
 | `video_codecs` / `audio_codecs` | list of strings | preset | `h264`, `hevc`, `av1` / `aac` |

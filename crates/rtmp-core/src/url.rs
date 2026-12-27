@@ -13,6 +13,18 @@ pub struct RtmpTarget {
     pub tc_url: String,
 }
 
+/// Where the key goes in a URL's query string, for servers which take it as a parameter.
+const KEY_PLACEHOLDER: &str = "{key}";
+
+/// What to send to publish with a key. Deliberately not `Debug`: every field can hold the key.
+pub struct PublishNames {
+    pub app: String,
+    pub tc_url: String,
+    pub stream_name: String,
+    /// Every form in which the key is sent.
+    pub secrets: Vec<String>,
+}
+
 /// Why a destination URL was rejected. No variant carries the URL, so none can leak it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum UrlError {
@@ -24,6 +36,8 @@ pub enum UrlError {
     BadPort,
     #[error("URL has no application path")]
     MissingApp,
+    #[error("{{key}} is only allowed in the URL's query string, after a `?`")]
+    MisplacedKey,
 }
 
 impl RtmpTarget {
@@ -56,6 +70,9 @@ impl RtmpTarget {
         if path.is_empty() {
             return Err(UrlError::MissingApp);
         }
+        if host.contains(KEY_PLACEHOLDER) || path.contains(KEY_PLACEHOLDER) {
+            return Err(UrlError::MisplacedKey);
+        }
 
         Ok(RtmpTarget {
             tls,
@@ -65,6 +82,38 @@ impl RtmpTarget {
             tc_url: url.to_owned(),
         })
     }
+
+    /// The key is the stream name, unless the URL has a place for it. Then it is
+    /// percent-encoded into the URL, and the stream name is empty.
+    pub fn with_key(&self, key: &str) -> PublishNames {
+        if !self.app.contains(KEY_PLACEHOLDER) {
+            return PublishNames {
+                app: self.app.clone(),
+                tc_url: self.tc_url.clone(),
+                stream_name: key.to_owned(),
+                secrets: vec![key.to_owned()],
+            };
+        }
+        let encoded = percent_encode(key);
+        PublishNames {
+            app: self.app.replace(KEY_PLACEHOLDER, &encoded),
+            tc_url: self.tc_url.replace(KEY_PLACEHOLDER, &encoded),
+            stream_name: String::new(),
+            secrets: vec![key.to_owned(), encoded],
+        }
+    }
+}
+
+/// Encodes everything but RFC 3986's unreserved characters.
+fn percent_encode(text: &str) -> String {
+    text.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b.into());
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        out
+    })
 }
 
 /// Splits `host[:port]` or `[ipv6][:port]`.
@@ -199,5 +248,37 @@ mod tests {
         ] {
             assert_eq!(RtmpTarget::parse(url), Err(UrlError::MissingApp), "{url}");
         }
+    }
+
+    #[test]
+    fn key_is_the_stream_name_by_default() {
+        let names = parse("rtmp://h/live2?backup=1").with_key("a&b");
+        assert_eq!(names.app, "live2?backup=1");
+        assert_eq!(names.tc_url, "rtmp://h/live2?backup=1");
+        assert_eq!(names.stream_name, "a&b");
+    }
+
+    #[test]
+    fn key_placeholder_is_filled_in_and_encoded() {
+        let target = parse("rtmp://h:21935/obs?user=obs&pass={key}");
+        assert!(target.app.contains("{key}"), "filled in only with a key");
+        let names = target.with_key("p&s? w%rd-._~é");
+        let encoded = "p%26s%3F%20w%25rd-._~%C3%A9";
+        assert_eq!(names.app, format!("obs?user=obs&pass={encoded}"));
+        assert_eq!(
+            names.tc_url,
+            format!("rtmp://h:21935/obs?user=obs&pass={encoded}")
+        );
+        assert_eq!(names.stream_name, "");
+        assert_eq!(names.secrets, ["p&s? w%rd-._~é", encoded]);
+    }
+
+    #[test]
+    fn key_placeholder_outside_the_query_rejected() {
+        for url in ["rtmp://h/{key}", "rtmp://h/a/{key}?x=1", "rtmp://{key}/a"] {
+            assert_eq!(RtmpTarget::parse(url), Err(UrlError::MisplacedKey), "{url}");
+        }
+        let message = UrlError::MisplacedKey.to_string();
+        assert!(message.starts_with("{key} is only allowed"), "{message}");
     }
 }
