@@ -208,6 +208,10 @@ fn parse_error(source: &str, error: &toml::de::Error) -> ConfigError {
 
 fn resolve(raw: RawConfig, env: &Env) -> Result<Config, ConfigError> {
     let ingest = raw.ingest;
+    let key_field = match ingest.key_file {
+        Some(_) => "key_file",
+        None => "key_env",
+    };
     let key = resolve_key(ingest.key_env, ingest.key_file, env).map_err(|e| {
         ConfigError::Invalid(match e.field {
             Some(field) => format!("ingest.{field}: {}", e.reason),
@@ -224,6 +228,7 @@ fn resolve(raw: RawConfig, env: &Env) -> Result<Config, ConfigError> {
         idle_timeout_ms: ingest.idle_timeout_ms.unwrap_or(5000),
         seq_header_wait_ms: ingest.seq_header_wait_ms.unwrap_or(3000),
     };
+    check_ingest(&ingest, key_field)?;
     let api = ApiConfig {
         listen: raw
             .api
@@ -252,6 +257,22 @@ fn resolve(raw: RawConfig, env: &Env) -> Result<Config, ConfigError> {
             .unwrap_or(DEFAULT_GOP_CACHE_MAX_BYTES),
         destinations,
     })
+}
+
+/// Rejects settings under which no publisher could ever be accepted, or stay.
+fn check_ingest(ingest: &IngestConfig, key_field: &str) -> Result<(), ConfigError> {
+    let invalid = |reason: String| Err(ConfigError::Invalid(format!("ingest.{reason}")));
+    // The session cuts the publisher's key at the query, and slashes off its app.
+    if ingest.key.expose().contains('?') {
+        return invalid(format!("{key_field}: the key must not contain '?'"));
+    }
+    if ingest.app.starts_with('/') || ingest.app.ends_with('/') {
+        return invalid("app: must not start or end with '/'".into());
+    }
+    if ingest.idle_timeout_ms == 0 {
+        return invalid("idle_timeout_ms: must be more than 0".into());
+    }
+    Ok(())
 }
 
 /// The error is the reason only; the caller adds the destination name.
@@ -570,6 +591,39 @@ mod tests {
         }
         let msg = error(load("[ingest]\n"));
         assert!(msg.contains("ingest.key_env"), "{msg}");
+    }
+
+    /// The session cuts what a publisher sends at the `?`.
+    #[test]
+    fn ingest_key_with_a_query_rejected() {
+        let env = |_: &str| Some("s3cret?x=1".to_owned());
+        let msg = error(Config::from_toml_str(INGEST, &env));
+        assert!(msg.contains("ingest.key_env") && msg.contains('?'), "{msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
+        let file = TempFile::new("query", "s3cret?x=1\n");
+        let msg = error(load(&format!("[ingest]\nkey_file = {:?}\n", file.0)));
+        assert!(msg.contains("ingest.key_file"), "{msg}");
+        // A destination's key may carry one.
+        let toml =
+            format!("{INGEST}[[destination]]\nname = \"a\"\npreset = \"soop\"\nkey_env = \"Q\"\n");
+        let env = |name: &str| Some(if name == "Q" { "a?b=1" } else { "k" }.to_owned());
+        assert!(Config::from_toml_str(&toml, &env).is_ok());
+    }
+
+    #[test]
+    fn ingest_app_with_an_outer_slash_rejected() {
+        for app in ["live/", "/live", "/"] {
+            let msg = error(load(&format!("{INGEST}app = \"{app}\"\n")));
+            assert!(msg.contains("ingest.app"), "{msg}");
+        }
+        let config = load(&format!("{INGEST}app = \"live/one\"\n")).unwrap();
+        assert_eq!(config.ingest.app, "live/one");
+    }
+
+    #[test]
+    fn zero_idle_timeout_rejected() {
+        let msg = error(load(&format!("{INGEST}idle_timeout_ms = 0\n")));
+        assert!(msg.contains("ingest.idle_timeout_ms"), "{msg}");
     }
 
     #[test]
