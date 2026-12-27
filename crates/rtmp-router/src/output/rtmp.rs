@@ -135,7 +135,8 @@ enum Fault {
 /// How an attempt ended.
 enum End {
     Cancelled,
-    /// The hub went idle or started a new generation.
+    /// The hub went idle or started a new generation, or the stream turned out
+    /// to be one the destination refuses.
     StreamOver,
     Failed {
         fault: Fault,
@@ -144,7 +145,7 @@ enum End {
     },
 }
 
-/// What ends a connection from within: `None` if the stream is over.
+/// What ends a connection from within: `None` if there is no more to send.
 type Stop = Option<Fault>;
 
 /// The session, shared between a connection's reader and writer.
@@ -301,7 +302,7 @@ impl RtmpOutput {
         let socket = tokio::select! {
             biased;
             () = cancel.cancelled() => return End::Cancelled,
-            () = stream_over(self.hub_rx.clone(), generation) => return End::StreamOver,
+            () = self.withdrawn(generation) => return End::StreamOver,
             socket = self.connect() => socket,
         };
         let session = ClientSession::new(ClientConfig {
@@ -382,7 +383,7 @@ impl RtmpOutput {
         let stop: Result<Stop, End> = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(End::Cancelled),
-            () = stream_over(self.hub_rx.clone(), generation) => Err(End::StreamOver),
+            () = self.withdrawn(generation) => Err(End::StreamOver),
             stop = self.read(&mut reader, &link, generation) => Ok(stop),
             stop = self.write(&mut writer, &link, generation) => Ok(stop),
             () = self.report(&link) => unreachable!("reports until dropped"),
@@ -491,7 +492,7 @@ impl RtmpOutput {
         let burst = {
             // Holding the hub, no frame can fall between the burst and the queue.
             let hub = lock(&self.hub);
-            if !self.is_current(generation) {
+            if !self.may_send(&self.hub_rx.borrow(), generation) {
                 return false;
             }
             lock(&self.queue.queue).clear();
@@ -560,9 +561,9 @@ impl RtmpOutput {
         if live.session.is_publishing()
             && let Some(frame) = self.pop()
         {
-            // Checked after the pop: the hub announces a new generation before
-            // queueing its first frame.
-            if !self.is_current(generation) {
+            // Checked after the pop: the hub announces a new generation, or a
+            // new codec, before queueing its first frame.
+            if !self.may_send(&self.hub_rx.borrow(), generation) {
                 return None;
             }
             live.measure(&frame);
@@ -695,8 +696,20 @@ impl RtmpOutput {
         lock(&self.queue.queue).pop()
     }
 
-    fn is_current(&self, generation: u64) -> bool {
-        is_current(&self.hub_rx.borrow(), generation)
+    /// Whether the stream of this generation is still one to send. A codec can
+    /// show up late, and be one the destination refuses.
+    fn may_send(&self, state: &HubState, generation: u64) -> bool {
+        is_current(state, generation)
+            && !matches!(
+                evaluate(&state.info, &self.rules, &self.name),
+                Verdict::Refused(_)
+            )
+    }
+
+    /// Returns once nothing more may be sent, or the hub is gone.
+    async fn withdrawn(&self, generation: u64) {
+        let mut hub_rx = self.hub_rx.clone();
+        let _ = hub_rx.wait_for(|s| !self.may_send(s, generation)).await;
     }
 }
 

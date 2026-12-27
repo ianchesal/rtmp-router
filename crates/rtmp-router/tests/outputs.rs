@@ -397,6 +397,44 @@ async fn hevc_refused_for_soop_destination() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn late_rejected_codec_is_refused_and_unpublished() {
+    let sink = RecordingSink::start().await;
+    let rules = "video_codecs = [\"h264\"]";
+    let router = start_outer(
+        "seq_header_wait_ms = 100",
+        &[destination("soop", &sink.url(), rules)],
+    )
+    .await;
+    let mut publisher = publisher(&router).await;
+    publisher
+        .session
+        .send_audio(0, Bytes::from_static(AAC_HEADER));
+    publisher.flush().await;
+    wait_state(&router, "soop", "publishing").await;
+    // An HEVC sequence header, then a keyframe.
+    publisher
+        .session
+        .send_video(0, Bytes::from_static(b"\x90hvc1\x01"));
+    publisher
+        .session
+        .send_video(33, Bytes::from_static(b"\x91hvc1\0\0\0\x01"));
+    publisher.flush().await;
+    let soop = wait_state(&router, "soop", "refused").await;
+    assert_eq!(
+        soop["verdict"]["messages"],
+        serde_json::json!(["codec hevc not accepted by soop"])
+    );
+    let seen = sink.wait_seen(|seen| seen[0].contains(&Seen::Closed)).await;
+    assert!(seen[0].contains(&Seen::Unpublished), "{seen:?}");
+    assert!(
+        !seen[0].iter().any(|s| matches!(s, Seen::Video(..))),
+        "{seen:?}"
+    );
+    assert_eq!(sink.connections.load(Ordering::SeqCst), 1);
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn verdict_follows_the_stream_while_publishing() {
     let sink = RecordingSink::start().await;
     let router = start_outer("", &[destination("soop", &sink.url(), "keyint_s = 2.0")]).await;
