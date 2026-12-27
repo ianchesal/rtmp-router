@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use rtmp_core::VideoCodec;
 use rtmp_core::amf0::{self, Amf0Value};
+use rtmp_core::chunk::MAX_MESSAGE_LEN;
 use rtmp_core::flv::{FlvError, VideoTagInfo, parse_audio_tag, parse_video_tag};
 use tokio::sync::{Notify, watch};
 
@@ -39,6 +40,15 @@ pub struct SharedQueue {
     /// Set by the output while it is publishing. Otherwise frames skip it.
     pub accepting: AtomicBool,
     pub dropped: AtomicU64,
+}
+
+impl SharedQueue {
+    /// Has the hub skip this output, and discards what is still queued.
+    pub(crate) fn leave(&self, hub: &SharedHub) {
+        let _hub = lock(hub);
+        self.accepting.store(false, Ordering::Release);
+        lock(&self.queue).clear();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +184,16 @@ impl Hub {
         else {
             return;
         };
+        let payload = amf0::encode(&[
+            Amf0Value::String("@setDataFrame".into()),
+            Amf0Value::String("onMetaData".into()),
+            object.clone(),
+        ]);
+        // It may have arrived without the `@setDataFrame`, and only just fit.
+        if payload.len() >= MAX_MESSAGE_LEN as usize {
+            tracing::warn!(bytes = payload.len(), "metadata is too large, ignoring it");
+            return;
+        }
         let number = |key| object.get(key).and_then(Amf0Value::as_f64);
         self.state.info.framerate = number("framerate");
         self.state.info.video_kbps = number("videodatarate");
@@ -183,11 +203,7 @@ impl Hub {
             timestamp: self.last_ingest_ts.unwrap_or(0),
             is_keyframe: false,
             is_sequence_header: false,
-            payload: amf0::encode(&[
-                Amf0Value::String("@setDataFrame".into()),
-                Amf0Value::String("onMetaData".into()),
-                object.clone(),
-            ]),
+            payload,
         };
         self.metadata = Some(frame.clone());
         self.publish_state();
@@ -890,6 +906,38 @@ mod tests {
         assert_eq!(info.framerate, Some(30.0));
         assert_eq!(info.video_kbps, Some(6000.0));
         assert_eq!(info.audio_kbps, Some(160.0));
+    }
+
+    /// Forwarding it would panic in the chunk encoder of every RTMP output.
+    #[test]
+    fn metadata_too_large_once_reencoded_is_dropped() {
+        let (mut hub, rx) = hub();
+        let q = output(&mut hub, "a");
+        hub.publish_start();
+        let values = |len| {
+            let props = vec![
+                ("framerate".into(), Amf0Value::Number(30.0)),
+                ("x".into(), Amf0Value::String("x".repeat(len))),
+            ];
+            [
+                Amf0Value::String("onMetaData".into()),
+                Amf0Value::Object(props),
+            ]
+        };
+        // What precedes it when forwarded.
+        let prefix = amf0::encode(&[Amf0Value::String("@setDataFrame".into())]).len();
+        // The longest message has a length of 24 bits.
+        let longest = (1 << 24) - 1;
+        let spare = longest - amf0::encode(&values(1 << 20)).len();
+        let as_sent = values((1 << 20) + spare);
+        assert_eq!(amf0::encode(&as_sent).len(), longest);
+        hub.on_metadata(&as_sent);
+        assert!(drain(&q).is_empty());
+        assert!(hub.startup_burst().is_empty());
+        assert_eq!(rx.borrow().info.framerate, None);
+
+        hub.on_metadata(&values((1 << 20) + spare - prefix));
+        assert_eq!(drain(&q)[0].payload.len(), longest);
     }
 
     #[test]

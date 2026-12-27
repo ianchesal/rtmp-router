@@ -24,7 +24,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-use super::OutputTask;
+use super::{OutputTask, Supervisor};
 use crate::backoff::Backoff;
 use crate::config::{Destination, DestinationKind};
 use crate::hub::{HubState, Phase, SharedHub, SharedQueue, lock};
@@ -78,29 +78,31 @@ fn spawn_with(
         max_bytes: dest.limits.queue_max_bytes,
     };
     let queue = lock(&hub).subscribe(&dest.name, limits);
-    let cancel = CancellationToken::new();
-    let output = RtmpOutput {
-        name: dest.name.clone(),
-        tls: target.tls.then(connector),
-        target: target.clone(),
-        key: key.clone(),
-        rules: dest.rules.clone(),
-        stall_limit: Duration::from_millis(dest.limits.stall_reconnect_ms),
-        max_publish_failures: dest.limits.max_publish_failures,
-        hub,
-        hub_rx,
-        queue,
-        status,
-        backoff: Backoff::new(dest.limits.backoff_initial_ms, dest.limits.backoff_max_ms),
-        publish_failures: 0,
-        retrying: false,
-        bytes_sent: AtomicU64::new(0),
-    };
-    OutputTask {
-        name: dest.name.clone(),
-        cancel: cancel.clone(),
-        join: tokio::spawn(output.run(cancel)),
-    }
+    let bytes_sent = Arc::new(AtomicU64::new(0));
+    let supervisor = Supervisor::new(dest, Arc::clone(&hub), Arc::clone(&queue), status.clone());
+    let (name, rules, limits) = (dest.name.clone(), dest.rules.clone(), dest.limits.clone());
+    let (target, key) = (target.clone(), key.clone());
+    let tls = target.tls.then(connector);
+    supervisor.spawn(move |cancel, after_panic| {
+        let output = RtmpOutput {
+            name: name.clone(),
+            tls: tls.clone(),
+            target: target.clone(),
+            key: key.clone(),
+            rules: rules.clone(),
+            stall_limit: Duration::from_millis(limits.stall_reconnect_ms),
+            max_publish_failures: limits.max_publish_failures,
+            hub: Arc::clone(&hub),
+            hub_rx: hub_rx.clone(),
+            queue: Arc::clone(&queue),
+            status: status.clone(),
+            backoff: Backoff::new(limits.backoff_initial_ms, limits.backoff_max_ms),
+            publish_failures: 0,
+            retrying: after_panic,
+            bytes_sent: Arc::clone(&bytes_sent),
+        };
+        output.run(cancel)
+    })
 }
 
 /// Why an attempt failed. None of these may carry a secret.
@@ -169,6 +171,8 @@ impl Live {
         let MediaFrame {
             timestamp, payload, ..
         } = frame;
+        #[cfg(test)]
+        assert_ne!(payload, super::PANIC_FRAME);
         match frame.kind {
             FrameKind::Audio => self.session.send_audio(timestamp, payload),
             FrameKind::Video => self.session.send_video(timestamp, payload),
@@ -207,7 +211,8 @@ struct RtmpOutput {
     publish_failures: u32,
     /// The last attempt failed.
     retrying: bool,
-    bytes_sent: AtomicU64,
+    /// Outlives a panic, as do the totals in the queue.
+    bytes_sent: Arc<AtomicU64>,
 }
 
 impl RtmpOutput {
@@ -388,7 +393,7 @@ impl RtmpOutput {
             stop = self.write(&mut writer, &link, generation) => Ok(stop),
             () = self.report(&link) => unreachable!("reports until dropped"),
         };
-        self.leave_stream();
+        self.queue.leave(&self.hub);
 
         let mut live = link.live.into_inner().unwrap_or_else(|e| e.into_inner());
         let was_stable = live
@@ -513,13 +518,6 @@ impl RtmpOutput {
             "publishing"
         );
         true
-    }
-
-    /// Has the hub skip this output, and discards what is still queued.
-    fn leave_stream(&self) {
-        let _hub = lock(&self.hub);
-        self.queue.accepting.store(false, Ordering::Release);
-        lock(&self.queue.queue).clear();
     }
 
     /// Writes the session's output and the queued frames.
@@ -673,15 +671,9 @@ impl RtmpOutput {
     /// a new one.
     fn show_offline(&self, state: DestState, error: Option<String>) {
         self.status.update(&self.name, |s| {
-            s.state = state;
-            s.video_kbps = 0.0;
-            s.audio_kbps = 0.0;
-            s.fps = 0.0;
-            s.queue_ms = 0;
-            s.queue_bytes = 0;
+            s.go_offline(state);
             s.dropped_frames = self.queue.dropped.load(Ordering::Relaxed);
             s.bytes_sent = self.bytes_sent.load(Ordering::Relaxed);
-            s.detected = None;
             // There is no stream to have a verdict on.
             if matches!(state, DestState::Idle | DestState::Connecting) {
                 s.verdict = None;

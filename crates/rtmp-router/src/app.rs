@@ -261,3 +261,116 @@ async fn bind(addr: SocketAddr, what: &str) -> anyhow::Result<(TcpListener, Sock
     let addr = listener.local_addr()?;
     Ok((listener, addr))
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::hub::lock;
+    use crate::output::PANIC_FRAME;
+    use crate::status::DestStatus;
+
+    /// A router with one destination, `test`. Its hub is fed directly.
+    async fn start_with(destination: &str) -> RouterHandle {
+        let toml = format!(
+            "[ingest]\nlisten = \"127.0.0.1:0\"\nkey_env = \"K\"\nidle_timeout_ms = 60000\n\
+             [api]\nlisten = \"127.0.0.1:0\"\n\
+             [[destination]]\nname = \"test\"\n{destination}\n"
+        );
+        let config = Config::from_toml_str(&toml, &|_| Some("test-key".into())).unwrap();
+        start(config, StartOptions::default()).await.unwrap()
+    }
+
+    async fn wait(router: &RouterHandle, pred: impl Fn(&DestStatus) -> bool) -> DestStatus {
+        let reached = async {
+            loop {
+                let dest = router.control.status.report().destinations.remove(0);
+                if pred(&dest) {
+                    return dest;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(10), reached).await {
+            Ok(dest) => dest,
+            Err(_) => panic!("status is {:?}", router.control.status.report()),
+        }
+    }
+
+    fn send_keyframe(router: &RouterHandle, ts: u32) {
+        let keyframe = Bytes::from_static(&[0x17, 1, 0, 0, 0, 1]);
+        lock(&router.control.hub).on_video(ts, keyframe).unwrap();
+    }
+
+    async fn recovers_from_a_panic(router: &RouterHandle) {
+        {
+            let mut hub = lock(&router.control.hub);
+            hub.publish_start();
+            let header = Bytes::from_static(&[0x17, 0, 0, 0, 0, 1]);
+            hub.on_video(0, header).unwrap();
+            hub.on_audio(0, Bytes::from_static(&[0xaf, 0, 0x12, 0x10]));
+        }
+        send_keyframe(router, 0);
+        let is_publishing = |d: &DestStatus| d.state == DestState::Publishing;
+        let before = wait(router, |d| is_publishing(d) && d.bytes_sent > 0).await;
+
+        // It stays in the GOP cache, so each new start panics too.
+        lock(&router.control.hub).on_audio(10, Bytes::from_static(PANIC_FRAME));
+        let is_down = |d: &DestStatus| {
+            d.state == DestState::Reconnecting
+                && d.last_error.as_deref() == Some("output task panicked")
+        };
+        wait(router, is_down).await;
+        assert!(router.control.set_enabled("test", true).await);
+        wait(router, is_down).await;
+        // This one clears the cache.
+        send_keyframe(router, 2000);
+        let after = wait(router, is_publishing).await;
+        assert_eq!(after.last_error, None);
+        assert!(after.bytes_sent >= before.bytes_sent, "{after:?}");
+
+        for enabled in [false, true] {
+            assert!(router.control.set_enabled("test", enabled).await);
+        }
+        wait(router, is_publishing).await;
+    }
+
+    const FAST_BACKOFF: &str = "backoff_initial_ms = 5\nbackoff_max_ms = 20";
+
+    #[tokio::test]
+    async fn rtmp_output_recovers_from_a_panic() {
+        let sink = start_with("preset = \"null\"").await;
+        let router = start_with(&format!(
+            "preset = \"custom\"\nurl = \"rtmp://{}/live\"\nkey_env = \"K\"\n{FAST_BACKOFF}",
+            sink.ingest_addr
+        ))
+        .await;
+        recovers_from_a_panic(&router).await;
+        wait(&sink, |d| d.state == DestState::Publishing).await;
+        router.shutdown().await;
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn null_output_recovers_from_a_panic() {
+        let router = start_with(&format!("preset = \"null\"\n{FAST_BACKOFF}")).await;
+        recovers_from_a_panic(&router).await;
+        router.shutdown().await;
+    }
+
+    /// The stream can end while a panicked output waits to start again.
+    #[tokio::test]
+    async fn panicked_output_goes_idle_with_the_stream() {
+        let router = start_with(&format!("preset = \"null\"\n{FAST_BACKOFF}")).await;
+        lock(&router.control.hub).publish_start();
+        send_keyframe(&router, 0);
+        lock(&router.control.hub).on_audio(10, Bytes::from_static(PANIC_FRAME));
+        lock(&router.control.hub).mark_ready();
+        wait(&router, |d| d.state == DestState::Reconnecting).await;
+        lock(&router.control.hub).publish_end();
+        lock(&router.control.hub).grace_expired();
+        wait(&router, |d| d.state == DestState::Idle).await;
+        router.shutdown().await;
+    }
+}

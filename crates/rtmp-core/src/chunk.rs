@@ -6,7 +6,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 const DEFAULT_CHUNK_SIZE: u32 = 128;
 const MAX_CHUNK_SIZE: u32 = 0x7fff_ffff;
-const MAX_MESSAGE_LEN: u32 = 16 * 1024 * 1024;
+/// Every message is shorter than this: its length has 24 bits.
+pub const MAX_MESSAGE_LEN: u32 = 16 * 1024 * 1024;
 /// Timestamp field value meaning "the real value follows in 4 more bytes".
 const EXTENDED: u32 = 0x00ff_ffff;
 const MAX_CSID: u32 = 65599;

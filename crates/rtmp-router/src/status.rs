@@ -117,6 +117,17 @@ impl DestStatus {
             over_cap: false,
         }
     }
+
+    /// Shows a state without a stream, for which there is nothing to measure.
+    pub(crate) fn go_offline(&mut self, state: DestState) {
+        self.state = state;
+        self.video_kbps = 0.0;
+        self.audio_kbps = 0.0;
+        self.fps = 0.0;
+        self.queue_ms = 0;
+        self.queue_bytes = 0;
+        self.detected = None;
+    }
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]

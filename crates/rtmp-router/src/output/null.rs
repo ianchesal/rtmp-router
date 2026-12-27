@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::fs::File;
@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
-use super::OutputTask;
+use super::{OutputTask, Supervisor};
 use crate::config::{Destination, DestinationKind};
 use crate::hub::{HubState, Phase, SharedHub, SharedQueue, lock};
 use crate::media::{FrameKind, MediaFrame};
@@ -42,25 +42,25 @@ pub fn spawn_null(
         max_bytes: dest.limits.queue_max_bytes,
     };
     let queue = lock(&hub).subscribe(&dest.name, limits);
-    let cancel = CancellationToken::new();
-    let output = NullOutput {
-        name: dest.name.clone(),
-        record_path,
-        rules: dest.rules.clone(),
-        hub,
-        hub_rx,
-        queue,
-        status,
-        recorder: None,
-        video: RateMeter::default(),
-        audio: RateMeter::default(),
-        bytes_sent: 0,
-    };
-    OutputTask {
-        name: dest.name.clone(),
-        cancel: cancel.clone(),
-        join: tokio::spawn(output.run(cancel)),
-    }
+    let bytes_sent = Arc::new(AtomicU64::new(0));
+    let supervisor = Supervisor::new(dest, Arc::clone(&hub), Arc::clone(&queue), status.clone());
+    let (name, rules) = (dest.name.clone(), dest.rules.clone());
+    supervisor.spawn(move |cancel, _after_panic| {
+        let output = NullOutput {
+            name: name.clone(),
+            record_path: record_path.clone(),
+            rules: rules.clone(),
+            hub: Arc::clone(&hub),
+            hub_rx: hub_rx.clone(),
+            queue: Arc::clone(&queue),
+            status: status.clone(),
+            recorder: None,
+            video: RateMeter::default(),
+            audio: RateMeter::default(),
+            bytes_sent: Arc::clone(&bytes_sent),
+        };
+        output.run(cancel)
+    })
 }
 
 struct NullOutput {
@@ -74,12 +74,18 @@ struct NullOutput {
     recorder: Option<FlvWriter>,
     video: RateMeter,
     audio: RateMeter,
-    bytes_sent: u64,
+    /// Outlives a panic, as do the totals in the queue.
+    bytes_sent: Arc<AtomicU64>,
 }
 
 impl NullOutput {
     async fn run(mut self, cancel: CancellationToken) {
         loop {
+            // After a panic the status is still that of a stream.
+            if !is_streamable(&self.hub_rx.borrow()) {
+                self.status
+                    .update(&self.name, |s| s.state = DestState::Idle);
+            }
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
@@ -149,26 +155,16 @@ impl NullOutput {
 
     /// Leaves the stream and discards what is still queued.
     async fn end(&mut self) {
-        {
-            let _hub = lock(&self.hub);
-            self.queue.accepting.store(false, Ordering::Release);
-            lock(&self.queue.queue).clear();
-        }
+        self.queue.leave(&self.hub);
         self.flush_recording().await;
         self.recorder = None;
         self.video = RateMeter::default();
         self.audio = RateMeter::default();
         let dropped = self.queue.dropped.load(Ordering::Relaxed);
         self.status.update(&self.name, |s| {
-            s.state = DestState::Idle;
-            s.video_kbps = 0.0;
-            s.audio_kbps = 0.0;
-            s.fps = 0.0;
-            s.queue_ms = 0;
-            s.queue_bytes = 0;
+            s.go_offline(DestState::Idle);
             s.dropped_frames = dropped;
-            s.bytes_sent = self.bytes_sent;
-            s.detected = None;
+            s.bytes_sent = self.bytes_sent.load(Ordering::Relaxed);
             s.verdict = None;
             s.preset_verdicts = None;
         });
@@ -185,8 +181,10 @@ impl NullOutput {
     }
 
     async fn consume(&mut self, frame: &MediaFrame) {
+        #[cfg(test)]
+        assert_ne!(frame.payload, super::PANIC_FRAME);
         let len = frame.payload.len();
-        self.bytes_sent += len as u64;
+        self.bytes_sent.fetch_add(len as u64, Ordering::Relaxed);
         if !frame.is_sequence_header {
             match frame.kind {
                 FrameKind::Video => self.video.add(Instant::now(), len),
@@ -222,7 +220,7 @@ impl NullOutput {
             s.queue_ms = queue_ms;
             s.queue_bytes = queue_bytes;
             s.dropped_frames = dropped;
-            s.bytes_sent = self.bytes_sent;
+            s.bytes_sent = self.bytes_sent.load(Ordering::Relaxed);
             s.detected = Some(detected);
         });
     }
