@@ -43,6 +43,19 @@ pub struct SharedQueue {
 }
 
 impl SharedQueue {
+    /// Has the hub queue what follows its startup burst, which this returns.
+    /// Without a keyframe in the burst, video is held back until the next one.
+    pub(crate) fn join(&self, hub: &Hub) -> Vec<MediaFrame> {
+        let burst = hub.startup_burst();
+        let mut queue = lock(&self.queue);
+        queue.clear();
+        if !burst.iter().any(|f| f.is_keyframe) {
+            queue.start_skipping();
+        }
+        self.accepting.store(true, Ordering::Release);
+        burst
+    }
+
     /// Has the hub skip this output, and discards what is still queued.
     pub(crate) fn leave(&self, hub: &SharedHub) {
         let _hub = lock(hub);

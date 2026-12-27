@@ -500,9 +500,7 @@ impl RtmpOutput {
             if !self.may_send(&self.hub_rx.borrow(), generation) {
                 return false;
             }
-            lock(&self.queue.queue).clear();
-            self.queue.accepting.store(true, Ordering::Release);
-            hub.startup_burst()
+            self.queue.join(&hub)
         };
         for frame in burst {
             live.send(frame);

@@ -98,6 +98,11 @@ impl OutputQueue {
         self.frames.is_empty()
     }
 
+    /// Enters skip mode, for a stream joined between keyframes.
+    pub fn start_skipping(&mut self) {
+        self.skipping = true;
+    }
+
     /// Empties the queue and leaves skip mode.
     pub fn clear(&mut self) {
         self.frames.clear();
@@ -356,6 +361,19 @@ mod tests {
         assert_eq!(q.push(audio(100)), 0);
         assert_eq!(q.push(video(132, true)), 3);
         assert_eq!(q.push(audio(100 + MAX_MS + 1)), 1);
+    }
+
+    #[test]
+    fn start_skipping_holds_video_until_a_keyframe() {
+        let mut q = queue(1 << 20);
+        q.start_skipping();
+        assert_eq!(q.push(header(FrameKind::Video)), 0);
+        assert_eq!(q.push(video(0, false)), 1);
+        assert_eq!(q.push(audio(10)), 0);
+        assert_eq!(q.push(video(33, true)), 0);
+        assert_eq!(q.push(video(66, false)), 0);
+        let times: Vec<u32> = drain(&mut q).iter().map(|f| f.timestamp).collect();
+        assert_eq!(times, [0, 10, 33, 66]);
     }
 
     #[test]

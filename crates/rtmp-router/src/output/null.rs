@@ -110,9 +110,7 @@ impl NullOutput {
             let state = self.hub_rx.borrow();
             is_streamable(&state).then_some(state.generation)?
         };
-        lock(&self.queue.queue).clear();
-        self.queue.accepting.store(true, Ordering::Release);
-        Some((generation, hub.startup_burst()))
+        Some((generation, self.queue.join(&hub)))
     }
 
     /// Consumes the stream until it ends, restarts or the output is cancelled.
@@ -443,6 +441,37 @@ mod tests {
                 (9, 0, vec![0x17, 0, 0, 0, 0, 2]),
                 (8, 0, AAC_HEADER.to_vec()),
                 (9, 0, vec![0x17, 1, 0, 0, 0, 2]),
+            ]
+        );
+    }
+
+    /// Giving up on a missing header discards the GOP the new publish began.
+    #[tokio::test]
+    async fn restart_after_the_header_wait_begins_at_a_keyframe() {
+        let s = setup("null-header-wait");
+        s.publish(1, 0);
+        s.wait(DestState::Publishing, PUBLISH_BYTES).await;
+        let video =
+            |first_byte, packet_type, id| Bytes::from(vec![first_byte, packet_type, 0, 0, 0, id]);
+        {
+            let mut hub = lock(&s.hub);
+            hub.publish_end();
+            hub.publish_start();
+            hub.on_video(0, video(0x17, 0, 1)).unwrap();
+            hub.on_video(0, video(0x17, 1, 2)).unwrap();
+            hub.mark_ready();
+        }
+        // It has joined the new stream once the header is counted.
+        s.wait(DestState::Publishing, PUBLISH_BYTES + 6).await;
+        lock(&s.hub).on_video(33, video(0x27, 1, 3)).unwrap();
+        lock(&s.hub).on_video(66, video(0x17, 1, 4)).unwrap();
+        s.wait(DestState::Publishing, PUBLISH_BYTES + 12).await;
+        let tags = s.finish().await;
+        assert_eq!(
+            tags,
+            [
+                (9, 0, vec![0x17, 0, 0, 0, 0, 1]),
+                (9, 66, vec![0x17, 1, 0, 0, 0, 4]),
             ]
         );
     }

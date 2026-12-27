@@ -445,3 +445,99 @@ async fn metrics_exposed_during_stream() {
     assert!(wait_child(ffmpeg).await.success());
     router.shutdown().await;
 }
+
+/// The type and body of each tag of an FLV file.
+fn flv_tags(path: &Path) -> Vec<(u8, Vec<u8>)> {
+    let file = std::fs::read(path).unwrap();
+    // After the file header and the first previous-tag size.
+    let mut rest = &file[13..];
+    let mut tags = Vec::new();
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes([0, rest[1], rest[2], rest[3]]) as usize;
+        tags.push((rest[0], rest[11..11 + len].to_vec()));
+        rest = &rest[11 + len + 4..];
+    }
+    tags
+}
+
+/// With the GOP cache over its cap there is no keyframe to start from.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_enabled_mid_gop_waits_for_a_keyframe() {
+    let sink = RecordingSink::start().await;
+    let recording = tmp_path("mid_gop.flv");
+    let toml = format!(
+        "gop_cache_max_bytes = 1000\n{}enabled = false\n\
+         [[destination]]\nname = \"d\"\npreset = \"custom\"\nurl = \"{}\"\n\
+         key_env = \"DEST\"\nenabled = false\n",
+        null_config(
+            "idle_timeout_ms = 60000",
+            &format!("record_path = {recording:?}")
+        ),
+        sink.url()
+    );
+    let router = start_router(&toml, &[("INGEST", INGEST_KEY), ("DEST", DEST_KEY)]).await;
+    let mut publisher = publish(&router).await;
+    let video = |first_byte: u8, id: u8| {
+        let mut payload = vec![id; 600];
+        payload[..5].copy_from_slice(&[first_byte, 1, 0, 0, 0]);
+        payload
+    };
+    let sound = vec![0xaf, 1, 0x21];
+    for id in 0..3 {
+        publisher.session.send_video(33, video(0x27, id).into());
+    }
+    publisher.flush().await;
+    // All of it has been measured, so it has gone through the hub too.
+    wait_for(
+        router.api_addr,
+        |s| s["ingest"]["video_kbps"].as_f64().unwrap() > 14.4,
+        TIMEOUT,
+    )
+    .await;
+    for name in ["test", "d"] {
+        toggle(&router, name, "enable").await;
+        wait_state(&router, name, "publishing").await;
+    }
+
+    let session = &mut publisher.session;
+    session.send_video(66, video(0x27, 3).into());
+    session.send_audio(70, sound.clone().into());
+    session.send_video(100, video(0x17, 4).into());
+    session.send_video(133, video(0x27, 5).into());
+    publisher.flush().await;
+
+    let expected = [
+        (9, AVC_HEADER.to_vec()),
+        (8, AAC_HEADER.to_vec()),
+        (8, sound),
+        (9, video(0x17, 4)),
+        (9, video(0x27, 5)),
+    ];
+    let is_last = |s: &Seen| matches!(s, Seen::Video(133, _));
+    let seen = sink.wait_seen(|s| s[0].iter().any(is_last)).await;
+    let received: Vec<_> = seen[0]
+        .iter()
+        .filter_map(|s| match s {
+            Seen::Audio(_, payload) => Some((8, payload.clone())),
+            Seen::Video(_, payload) => Some((9, payload.clone())),
+            _ => None,
+        })
+        .collect();
+    let summary = |tags: &[(u8, Vec<u8>)]| -> Vec<_> {
+        tags.iter()
+            .map(|(kind, payload)| (*kind, payload[..payload.len().min(6)].to_vec()))
+            .collect()
+    };
+    assert_eq!(summary(&received), summary(&expected), "rtmp output");
+    wait_for(
+        router.api_addr,
+        |s| {
+            let dropped = |name| dest(s, name)["dropped_frames"].as_u64();
+            dropped("test") == Some(1) && dropped("d") == Some(1)
+        },
+        TIMEOUT,
+    )
+    .await;
+    router.shutdown().await;
+    assert_eq!(flv_tags(&recording), expected, "null output");
+}
