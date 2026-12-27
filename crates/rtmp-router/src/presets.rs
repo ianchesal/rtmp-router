@@ -83,7 +83,7 @@ const YOUTUBE_SERVERS: &[(&str, &str)] = &[
     ("primary", "rtmps://a.rtmps.youtube.com:443/live2"),
     ("backup", "rtmps://b.rtmps.youtube.com:443/live2?backup=1"),
     ("primary-rtmp", "rtmp://a.rtmp.youtube.com/live2"),
-    ("backup-rtmp", "rtmp://b.rtmp.youtube.com/live2"),
+    ("backup-rtmp", "rtmp://b.rtmp.youtube.com/live2?backup=1"),
 ];
 
 /// The network presets come first: [`network_presets`] relies on it.
@@ -182,7 +182,17 @@ mod tests {
     fn youtube_rules_match_spec() {
         use VideoCodec::{Av1, H264, Hevc};
         assert_eq!(rules("youtube"), expected(&[H264, Hevc, Av1], 51000, 160));
-        assert_eq!(preset("youtube").unwrap().default_server, Some("primary"));
+        let youtube = preset("youtube").unwrap();
+        assert_eq!(youtube.default_server, Some("primary"));
+        assert_eq!(
+            youtube.servers,
+            [
+                ("primary", "rtmps://a.rtmps.youtube.com:443/live2"),
+                ("backup", "rtmps://b.rtmps.youtube.com:443/live2?backup=1"),
+                ("primary-rtmp", "rtmp://a.rtmp.youtube.com/live2"),
+                ("backup-rtmp", "rtmp://b.rtmp.youtube.com/live2?backup=1"),
+            ]
+        );
     }
 
     #[test]

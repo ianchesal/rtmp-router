@@ -235,7 +235,7 @@ OBS's `plugins/rtmp-services/data/services.json` (read 2026-12-26).
 |---|---|---|---|---|---|
 | `soop` | `default` → `rtmp://stream.soop.live/app/` | `default` | h264 | 8000 / 192 | 2s |
 | `twitch` | 13 regional keys (for example `us-west`, `asia-seoul`) → `rtmp://<region>.contribute.live-video.net/app/` | none (config error if unset) | h264 | 6000 / 320 | 2s |
-| `youtube` | `primary` → `rtmps://a.rtmps.youtube.com:443/live2`; `backup` → `rtmps://b.rtmps.youtube.com:443/live2?backup=1`; `primary-rtmp` / `backup-rtmp` → legacy `rtmp://{a,b}.rtmp.youtube.com/live2` | `primary` | h264, hevc, av1 | 51000 / 160 | 2s |
+| `youtube` | `primary` → `rtmps://a.rtmps.youtube.com:443/live2`; `backup` → `rtmps://b.rtmps.youtube.com:443/live2?backup=1`; legacy `primary-rtmp` → `rtmp://a.rtmp.youtube.com/live2`; `backup-rtmp` → `rtmp://b.rtmp.youtube.com/live2?backup=1` | `primary` | h264, hevc, av1 | 51000 / 160 | 2s |
 | `null` | none (in-process sink, no network) | — | any | none | none |
 
 Audio codec for every network preset: aac.
