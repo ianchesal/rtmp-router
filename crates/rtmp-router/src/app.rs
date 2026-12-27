@@ -1,5 +1,6 @@
 //! Puts the router together: ingest, hub, outputs and API.
 
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -8,15 +9,17 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::api;
-use crate::config::Config;
-use crate::hub::Hub;
+use crate::config::{Config, Destination};
+use crate::hub::{Hub, HubState, SharedHub};
 use crate::ingest::Ingest;
 use crate::output::{self, OutputTask};
-use crate::status::StatusBoard;
+use crate::reload::{self, ReloadPlan};
+use crate::status::{DestState, StatusBoard};
 
 /// How long shutdown waits for connections to finish.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,15 +36,13 @@ pub struct RouterHandle {
     pub api_addr: SocketAddr,
     cancel: CancellationToken,
     tasks: TaskTracker,
-    outputs: Vec<OutputTask>,
+    control: Arc<Control>,
 }
 
 impl RouterHandle {
     pub async fn shutdown(self) {
         self.cancel.cancel();
-        for output in self.outputs {
-            output.stop().await;
-        }
+        self.control.close().await;
         self.tasks.close();
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, self.tasks.wait())
             .await
@@ -67,12 +68,21 @@ pub async fn start(cfg: Config, opts: StartOptions) -> anyhow::Result<RouterHand
     let cancel = CancellationToken::new();
     let tasks = TaskTracker::new();
 
-    let outputs = cfg
-        .destinations
-        .iter()
-        .filter(|dest| dest.enabled)
-        .map(|dest| output::spawn(dest, Arc::clone(&hub), hub_rx.clone(), status.clone()))
-        .collect();
+    let control = Arc::new(Control {
+        hub: Arc::clone(&hub),
+        hub_rx,
+        status: status.clone(),
+        config_path: opts.config_path,
+        state: tokio::sync::Mutex::new(State {
+            config: cfg.clone(),
+            overrides: HashMap::new(),
+            outputs: Vec::new(),
+            closed: false,
+        }),
+    });
+    control
+        .apply(&mut *control.state.lock().await, &HashSet::new())
+        .await;
 
     let ingest = Arc::new(Ingest {
         cfg: cfg.ingest,
@@ -87,8 +97,9 @@ pub async fn start(cfg: Config, opts: StartOptions) -> anyhow::Result<RouterHand
     tasks.spawn(ingest.serve(ingest_listener));
 
     let stopped = cancel.clone().cancelled_owned();
+    let router = api::router(Arc::clone(&control));
     tasks.spawn(async move {
-        let server = axum::serve(api_listener, api::router(status));
+        let server = axum::serve(api_listener, router);
         if let Err(error) = server.with_graceful_shutdown(stopped).await {
             tracing::error!(%error, "API server failed");
         }
@@ -100,8 +111,146 @@ pub async fn start(cfg: Config, opts: StartOptions) -> anyhow::Result<RouterHand
         api_addr,
         cancel,
         tasks,
-        outputs,
+        control,
     })
+}
+
+/// What the API can change while the router runs.
+pub(crate) struct Control {
+    pub(crate) status: StatusBoard,
+    hub: SharedHub,
+    hub_rx: watch::Receiver<HubState>,
+    config_path: Option<PathBuf>,
+    /// Held for the whole of a change, so that changes happen one at a time.
+    state: tokio::sync::Mutex<State>,
+}
+
+struct State {
+    /// As started, with the destinations of the last reload.
+    config: Config,
+    /// Runtime toggles: they replace `enabled` of the destination named.
+    overrides: HashMap<String, bool>,
+    outputs: Vec<OutputTask>,
+    /// The router is shutting down, so nothing more may start.
+    closed: bool,
+}
+
+impl State {
+    /// The destinations with the runtime toggles applied.
+    fn destinations(&self) -> Vec<Destination> {
+        let mut destinations = self.config.destinations.clone();
+        for dest in &mut destinations {
+            if let Some(&enabled) = self.overrides.get(&dest.name) {
+                dest.enabled = enabled;
+            }
+        }
+        destinations
+    }
+}
+
+impl Control {
+    /// Enables or disables a destination until the router stops or a reload
+    /// changes `enabled` in the file. False if there is none called `name`.
+    ///
+    /// Must not be dropped part way, or outputs are left stopped.
+    pub(crate) async fn set_enabled(&self, name: &str, enabled: bool) -> bool {
+        let mut state = self.state.lock().await;
+        if !state.config.destinations.iter().any(|d| d.name == name) {
+            return false;
+        }
+        state.overrides.insert(name.to_owned(), enabled);
+        let current = self.status.report().destinations;
+        let current = current.iter().find(|d| d.name == name).map(|d| d.state);
+        // A failed output only starts again when replaced.
+        let restart = match current {
+            Some(DestState::Failed) => true,
+            Some(current) => (current == DestState::Disabled) == enabled,
+            None => true,
+        };
+        let restart = restart.then(|| name.to_owned()).into_iter().collect();
+        self.apply(&mut state, &restart).await;
+        true
+    }
+
+    /// Rereads the config file and applies what changed in its destinations.
+    /// On an error nothing changes.
+    ///
+    /// Must not be dropped part way, or outputs are left stopped.
+    pub(crate) async fn reload(&self) -> Result<ReloadPlan, String> {
+        let mut state = self.state.lock().await;
+        let path = self
+            .config_path
+            .as_ref()
+            .ok_or("no config file to reload")?;
+        let new = Config::load(path).map_err(|error| error.to_string())?;
+
+        let mut plan = reload::diff(&state.config.destinations, &new.destinations);
+        plan.restart_required = reload::restart_required(&state.config, &new);
+        let current = self.status.report().destinations;
+        plan.retry_failed(|name| {
+            current
+                .iter()
+                .any(|d| d.name == name && d.state == DestState::Failed)
+        });
+        for name in plan.enabled_changed.iter().chain(&plan.removed) {
+            state.overrides.remove(name);
+        }
+        let before = state.destinations();
+        state.config.destinations = new.destinations;
+
+        let mut restart: HashSet<String> =
+            plan.changed.iter().chain(&plan.retried).cloned().collect();
+        for dest in state.destinations() {
+            if before
+                .iter()
+                .any(|d| d.name == dest.name && d.enabled != dest.enabled)
+            {
+                restart.insert(dest.name);
+            }
+        }
+        self.apply(&mut state, &restart).await;
+        tracing::info!(?plan, "config reloaded");
+        Ok(plan)
+    }
+
+    /// Makes the outputs and the status match the config, replacing those named
+    /// in `restart`.
+    async fn apply(&self, state: &mut State, restart: &HashSet<String>) {
+        if state.closed {
+            return;
+        }
+        let destinations = state.destinations();
+        let (keep, stop): (Vec<_>, Vec<_>) = std::mem::take(&mut state.outputs)
+            .into_iter()
+            .partition(|output| {
+                !restart.contains(&output.name)
+                    && destinations
+                        .iter()
+                        .any(|d| d.enabled && d.name == output.name)
+            });
+        state.outputs = keep;
+        // Each is gone before the status is reset and its successor subscribes.
+        for output in stop {
+            output.stop().await;
+        }
+        self.status.set_destinations(&destinations, restart);
+        for dest in destinations.iter().filter(|d| d.enabled) {
+            if state.outputs.iter().all(|o| o.name != dest.name) {
+                let hub = Arc::clone(&self.hub);
+                let output = output::spawn(dest, hub, self.hub_rx.clone(), self.status.clone());
+                state.outputs.push(output);
+            }
+        }
+    }
+
+    /// Stops every output, for good.
+    async fn close(&self) {
+        let mut state = self.state.lock().await;
+        state.closed = true;
+        for output in std::mem::take(&mut state.outputs) {
+            output.stop().await;
+        }
+    }
 }
 
 async fn bind(addr: SocketAddr, what: &str) -> anyhow::Result<(TcpListener, SocketAddr)> {

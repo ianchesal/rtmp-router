@@ -1,6 +1,6 @@
 //! What the router reports about itself, shared by the ingest, the outputs and the API.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,9 @@ pub struct DestStatus {
     /// Null destinations only: how each preset would judge the stream.
     pub preset_verdicts: Option<Vec<(String, VerdictView)>>,
     pub detected: Option<StreamInfoView>,
+    /// The stream of `verdict` is over Twitch's cap.
+    #[serde(skip)]
+    over_cap: bool,
 }
 
 impl DestStatus {
@@ -110,6 +113,7 @@ impl DestStatus {
             verdict: None,
             preset_verdicts: None,
             detected: None,
+            over_cap: false,
         }
     }
 }
@@ -153,8 +157,6 @@ pub struct StatusReport {
 #[derive(Clone)]
 pub struct StatusBoard {
     report: Arc<RwLock<StatusReport>>,
-    /// An enabled destination uses the twitch preset.
-    to_twitch: bool,
 }
 
 impl StatusBoard {
@@ -165,17 +167,53 @@ impl StatusBoard {
         };
         StatusBoard {
             report: Arc::new(RwLock::new(report)),
-            to_twitch: destinations
-                .iter()
-                .any(|d| d.enabled && d.preset == "twitch"),
         }
     }
 
+    /// A copy of the current status. While a twitch destination is enabled, the
+    /// verdicts of the others note its cap.
     pub fn report(&self) -> StatusReport {
-        self.report
+        let mut report = self
+            .report
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        let to_twitch = report
+            .destinations
+            .iter()
+            .any(|d| d.preset == "twitch" && d.state != DestState::Disabled);
+        if to_twitch {
+            for dest in &mut report.destinations {
+                if dest.over_cap
+                    && dest.preset != "twitch"
+                    && let Some(view) = &mut dest.verdict
+                {
+                    view.messages.push(format!(
+                        "stream capped by twitch at {TWITCH_CAP_KBPS} kbps (no transcoding)"
+                    ));
+                    if view.level == VerdictLevel::Ok {
+                        view.level = VerdictLevel::Warn;
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    /// Lists `destinations`, in their order. Those which are new or in `fresh`
+    /// start over; the rest keep their status.
+    pub fn set_destinations(&self, destinations: &[Destination], fresh: &HashSet<String>) {
+        let mut report = self.report.write().unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::take(&mut report.destinations);
+        report.destinations = destinations
+            .iter()
+            .map(|dest| {
+                old.iter()
+                    .find(|d| d.name == dest.name && !fresh.contains(&d.name))
+                    .cloned()
+                    .unwrap_or_else(|| DestStatus::new(dest))
+            })
+            .collect();
     }
 
     /// Does nothing if there is no destination called `name`.
@@ -186,24 +224,14 @@ impl StatusBoard {
         }
     }
 
-    /// Shows how the destination called `name` judges the stream, noting Twitch's
-    /// cap on those which don't go to Twitch.
+    /// Shows how the destination called `name` judges the stream.
     pub fn set_verdict(&self, name: &str, verdict: Verdict, info: &StreamInfo) {
-        let over_cap = self.to_twitch
-            && info
-                .video_kbps
-                .is_some_and(|kbps| kbps > f64::from(TWITCH_CAP_KBPS));
+        let over_cap = info
+            .video_kbps
+            .is_some_and(|kbps| kbps > f64::from(TWITCH_CAP_KBPS));
         self.update(name, |dest| {
-            let mut view = verdict.view();
-            if over_cap && dest.preset != "twitch" {
-                view.messages.push(format!(
-                    "stream capped by twitch at {TWITCH_CAP_KBPS} kbps (no transcoding)"
-                ));
-                if view.level == VerdictLevel::Ok {
-                    view.level = VerdictLevel::Warn;
-                }
-            }
-            dest.verdict = Some(view);
+            dest.verdict = Some(verdict.view());
+            dest.over_cap = over_cap;
         });
     }
 
@@ -306,6 +334,41 @@ mod tests {
         ] {
             assert_eq!(untouched, Verdict::Ok.view());
         }
+    }
+
+    #[test]
+    fn the_twitch_cap_note_follows_the_enabled_set() {
+        let toml = "[ingest]\nkey_env = \"K\"\n\
+                    [[destination]]\nname = \"tv\"\npreset = \"twitch\"\n\
+                    server = \"us-east-ohio\"\nkey_env = \"K\"\n\
+                    [[destination]]\nname = \"test\"\npreset = \"null\"\n";
+        let config = Config::from_toml_str(toml, &|_| Some("test-key".into())).unwrap();
+        let mut destinations = config.destinations;
+        let status = StatusBoard::new(&destinations);
+        let info = StreamInfo {
+            video_kbps: Some(9000.0),
+            ..StreamInfo::default()
+        };
+        status.set_verdict("test", Verdict::Ok, &info);
+        let level = || {
+            status.report().destinations[1]
+                .verdict
+                .clone()
+                .unwrap()
+                .level
+        };
+        assert_eq!(level(), VerdictLevel::Warn);
+        // Toggled off, then on: the verdict already shown follows.
+        let fresh = HashSet::from(["tv".to_owned()]);
+        for (enabled, expected) in [(false, VerdictLevel::Ok), (true, VerdictLevel::Warn)] {
+            destinations[0].enabled = enabled;
+            status.set_destinations(&destinations, &fresh);
+            assert_eq!(level(), expected);
+        }
+        // Removed altogether.
+        status.set_destinations(&destinations[1..], &HashSet::new());
+        let dest = status.report().destinations.remove(0);
+        assert_eq!(dest.verdict.unwrap(), Verdict::Ok.view());
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod media;
 pub mod output;
 pub mod presets;
 pub mod queue;
+pub mod reload;
 pub mod secret;
 pub mod status;
 pub mod stream_info;

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rtmp-router</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --dim: #888; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem; }
+  header { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  h1 { font-size: 1.3rem; margin: 0; }
+  button { font: inherit; padding: .25rem .8rem; cursor: pointer; }
+  #ingest { border: 1px solid var(--line); border-radius: 6px; padding: .6rem 1rem; margin: 1rem 0; }
+  #ingest span + span { margin-left: 1.5rem; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .35rem .6rem; vertical-align: top; }
+  th { color: var(--dim); font-weight: 500; }
+  tbody tr:first-child td { border-top: 1px solid var(--line); }
+  td.num { font-variant-numeric: tabular-nums; }
+  tr.detail td { padding-top: 0; }
+  tr.detail div:empty { display: none; }
+  .badge { display: inline-block; border-radius: 4px; padding: 0 .45rem; background: #8883; }
+  .publishing, .live, .ok { background: #2a93; }
+  .connecting, .reconnecting, .grace, .warn { background: #c8880055; }
+  .failed, .refused { background: #d3333355; }
+  .error { color: #d33; }
+</style>
+</head>
+<body>
+<header>
+  <h1>rtmp-router</h1>
+  <button id="reload" type="button">Reload config</button>
+  <span id="notice" role="status"></span>
+  <span id="offline" class="error" hidden>cannot reach the router; values are stale</span>
+</header>
+<section id="ingest">
+  <span>Ingest <b id="ingest-state" class="badge">…</b></span>
+  <span id="ingest-remote"></span>
+  <span id="ingest-rate"></span>
+</section>
+<div class="scroll">
+<table id="destinations">
+  <thead>
+    <tr>
+      <th>Destination</th><th>State</th><th>kbps</th><th>fps</th><th>Queue ms</th>
+      <th>Dropped</th><th>Reconnects</th><th></th>
+    </tr>
+  </thead>
+</table>
+</div>
+<script>
+"use strict";
+// Everything from the server goes into the page as text, never as markup.
+const byId = (id) => document.getElementById(id);
+const rows = new Map();
+
+function element(tag, parent, className) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (parent) parent.append(node);
+  return node;
+}
+
+function badge(node, value) {
+  node.textContent = value;
+  node.className = "badge " + value;
+}
+
+// Rows are built once and then updated, so a button stays put while clicked.
+function createRow(name) {
+  const body = element("tbody");
+  const main = element("tr", body);
+  const title = element("td", main);
+  element("b", title).textContent = name;
+  const preset = element("div", title);
+  const state = element("span", element("td", main));
+  const numbers = [0, 1, 2, 3, 4].map(() => element("td", main, "num"));
+  const button = element("button", element("td", main));
+  button.type = "button";
+  const detail = element("td", element("tr", body, "detail"));
+  detail.colSpan = 8;
+  const error = element("div", detail, "error");
+  const verdict = element("div", detail);
+  const presets = element("div", detail);
+  const row = { body, preset, state, numbers, button, error, verdict, presets };
+  button.addEventListener("click", () => {
+    const action = row.disabled ? "enable" : "disable";
+    post("/api/destinations/" + encodeURIComponent(name) + "/" + action);
+  });
+  rows.set(name, row);
+  return row;
+}
+
+function showVerdict(parent, label, verdict) {
+  const line = element("div", parent);
+  badge(element("span", line), verdict.level);
+  const text = [label, verdict.messages.join("; ")].filter(Boolean).join(": ");
+  line.append(" " + text);
+}
+
+function updateRow(row, dest) {
+  row.disabled = dest.state === "disabled";
+  row.preset.textContent = dest.preset;
+  badge(row.state, dest.state);
+  const values = [
+    Math.round(dest.video_kbps + dest.audio_kbps),
+    Math.round(dest.fps),
+    dest.queue_ms,
+    dest.dropped_frames,
+    dest.reconnects,
+  ];
+  values.forEach((value, i) => { row.numbers[i].textContent = value; });
+  row.button.textContent = row.disabled ? "Enable" : "Disable";
+  row.error.textContent = dest.last_error ? "Last error: " + dest.last_error : "";
+  row.verdict.replaceChildren();
+  if (dest.verdict) showVerdict(row.verdict, "", dest.verdict);
+  row.presets.replaceChildren();
+  for (const [preset, verdict] of dest.preset_verdicts || []) {
+    showVerdict(row.presets, preset, verdict);
+  }
+}
+
+function show(status) {
+  const ingest = status.ingest;
+  badge(byId("ingest-state"), ingest.state);
+  byId("ingest-remote").textContent = ingest.remote || "";
+  byId("ingest-rate").textContent = "video " + Math.round(ingest.video_kbps) +
+    " kbps, audio " + Math.round(ingest.audio_kbps) + " kbps";
+
+  const table = byId("destinations");
+  const names = new Set(status.destinations.map((d) => d.name));
+  for (const [name, row] of rows) {
+    if (!names.has(name)) {
+      row.body.remove();
+      rows.delete(name);
+    }
+  }
+  status.destinations.forEach((dest, i) => {
+    const row = rows.get(dest.name) || createRow(dest.name);
+    updateRow(row, dest);
+    // After the header, in the order of the config.
+    const there = table.tBodies[i];
+    if (there !== row.body) table.insertBefore(row.body, there || null);
+  });
+}
+
+async function refresh() {
+  try {
+    const reply = await fetch("/api/status", { signal: AbortSignal.timeout(5000) });
+    if (!reply.ok) throw new Error(reply.status);
+    show(await reply.json());
+    byId("offline").hidden = true;
+  } catch {
+    byId("offline").hidden = false;
+  }
+}
+
+async function post(path) {
+  const notice = byId("notice");
+  notice.textContent = "";
+  notice.className = "";
+  try {
+    const reply = await fetch(path, { method: "POST" });
+    if (!reply.ok) {
+      const body = await reply.json().catch(() => ({}));
+      throw new Error(body.error || "request failed (" + reply.status + ")");
+    }
+    if (reply.status === 200) notice.textContent = summary(await reply.json());
+  } catch (error) {
+    notice.textContent = error.message;
+    notice.className = "error";
+  }
+  await refresh();
+}
+
+// What a reload did, leaving out the lists which are empty.
+function summary(plan) {
+  const parts = Object.entries(plan)
+    .filter(([, names]) => names.length)
+    .map(([what, names]) => what.replace("_", " ") + ": " + names.join(", "));
+  return "Reloaded. " + parts.join("; ");
+}
+
+byId("reload").addEventListener("click", () => post("/api/reload"));
+
+async function poll() {
+  await refresh();
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>
