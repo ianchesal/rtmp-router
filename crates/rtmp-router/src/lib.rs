@@ -9,6 +9,7 @@ pub mod config;
 pub mod hub;
 pub mod ingest;
 pub mod media;
+mod metrics;
 pub mod output;
 pub mod presets;
 pub mod queue;

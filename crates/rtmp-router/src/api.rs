@@ -19,6 +19,7 @@ pub(crate) fn router(control: Arc<Control>) -> Router {
     Router::new()
         .route("/", get(async || Html(INDEX)))
         .route("/api/status", get(get_status))
+        .route("/metrics", get(get_metrics))
         .route("/api/destinations/{name}/enable", post(enable))
         .route("/api/destinations/{name}/disable", post(disable))
         .route("/api/reload", post(reload))
@@ -51,6 +52,12 @@ fn is_same_origin(headers: &HeaderMap) -> bool {
 
 async fn get_status(State(control): State<Arc<Control>>) -> Json<StatusReport> {
     Json(control.status.report())
+}
+
+async fn get_metrics(State(control): State<Arc<Control>>) -> impl IntoResponse {
+    let content_type = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+    let text = control.status.metrics_text();
+    ([(header::CONTENT_TYPE, content_type)], text)
 }
 
 async fn enable(State(control): State<Arc<Control>>, Path(name): Path<String>) -> StatusCode {

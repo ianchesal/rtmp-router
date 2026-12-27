@@ -407,3 +407,41 @@ async fn twitch_cap_note_follows_toggles_and_reloads() {
     wait_capped(false).await;
     router.shutdown().await;
 }
+
+/// The value of the sample written exactly as `series`.
+fn sample(body: &str, series: &str) -> Option<f64> {
+    body.lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .map(|value| value.parse().expect("a number"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_exposed_during_stream() {
+    if !require_ffmpeg() {
+        return;
+    }
+    let router = start_null_router("", "").await;
+    let ffmpeg = ffmpeg_publish(&ingest_url(&router, "live", INGEST_KEY), 5, "libx264");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let (code, body) = http(router.api_addr, "GET", "/metrics").await;
+    assert_eq!(code, 200);
+    let value =
+        |series: &str| sample(&body, series).unwrap_or_else(|| panic!("no {series} in:\n{body}"));
+    assert!(value("rtmp_router_output_bytes_total{destination=\"test\"}") > 0.0);
+    assert!(value("rtmp_router_ingest_bytes_total") > 0.0);
+    assert_eq!(value("rtmp_router_ingest_state{state=\"live\"}"), 1.0);
+    assert_eq!(value("rtmp_router_ingest_state{state=\"idle\"}"), 0.0);
+    let state = "rtmp_router_output_state{destination=\"test\",state=\"publishing\"}";
+    assert_eq!(value(state), 1.0);
+    for name in ["dropped_frames_total", "reconnects_total", "queue_ms"] {
+        value(&format!(
+            "rtmp_router_output_{name}{{destination=\"test\"}}"
+        ));
+    }
+    assert!(body.ends_with("# EOF\n"), "{body}");
+    assert!(!body.contains(INGEST_KEY));
+
+    assert!(wait_child(ffmpeg).await.success());
+    router.shutdown().await;
+}

@@ -347,12 +347,14 @@ impl Connection {
                 hub.on_audio(timestamp, payload);
                 drop(hub);
                 publish.audio.add(now, len);
+                publish.ingest.status.record_ingest_bytes(len);
             }
             ServerEvent::Video { timestamp, payload } => {
                 let len = payload.len();
                 let result = hub.on_video(timestamp, payload);
                 drop(hub);
                 publish.video.add(now, len);
+                publish.ingest.status.record_ingest_bytes(len);
                 match result {
                     Ok(()) => {}
                     Err(FlvError::Multitrack) => bail!(

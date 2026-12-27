@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::config::Destination;
+use crate::metrics::Metrics;
 use crate::stream_info::StreamInfo;
 use crate::verdict::Verdict;
 
@@ -157,6 +158,8 @@ pub struct StatusReport {
 #[derive(Clone)]
 pub struct StatusBoard {
     report: Arc<RwLock<StatusReport>>,
+    /// Written only while `report` is locked for writing.
+    metrics: Arc<Metrics>,
 }
 
 impl StatusBoard {
@@ -165,8 +168,14 @@ impl StatusBoard {
             ingest: IngestStatus::without_publisher(IngestState::Idle),
             destinations: destinations.iter().map(DestStatus::new).collect(),
         };
+        let metrics = Metrics::new();
+        metrics.record_ingest(&report.ingest);
+        for dest in &report.destinations {
+            metrics.record_destination(dest);
+        }
         StatusBoard {
             report: Arc::new(RwLock::new(report)),
+            metrics: Arc::new(metrics),
         }
     }
 
@@ -214,6 +223,10 @@ impl StatusBoard {
                     .unwrap_or_else(|| DestStatus::new(dest))
             })
             .collect();
+        self.metrics.clear_destinations();
+        for dest in &report.destinations {
+            self.metrics.record_destination(dest);
+        }
     }
 
     /// Does nothing if there is no destination called `name`.
@@ -221,6 +234,7 @@ impl StatusBoard {
         let mut report = self.report.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(dest) = report.destinations.iter_mut().find(|d| d.name == name) {
             change(dest);
+            self.metrics.record_destination(dest);
         }
     }
 
@@ -238,6 +252,19 @@ impl StatusBoard {
     pub fn update_ingest(&self, change: impl FnOnce(&mut IngestStatus)) {
         let mut report = self.report.write().unwrap_or_else(PoisonError::into_inner);
         change(&mut report.ingest);
+        self.metrics.record_ingest(&report.ingest);
+    }
+
+    /// Counted apart from the status, which has no total for the ingest.
+    pub(crate) fn record_ingest_bytes(&self, bytes: usize) {
+        self.metrics.record_ingest_bytes(bytes);
+    }
+
+    /// The metrics in the OpenMetrics text format.
+    pub(crate) fn metrics_text(&self) -> String {
+        // Not while the destinations are part way through being replaced.
+        let _report = self.report.read().unwrap_or_else(PoisonError::into_inner);
+        self.metrics.encode()
     }
 }
 
@@ -369,6 +396,32 @@ mod tests {
         status.set_destinations(&destinations[1..], &HashSet::new());
         let dest = status.report().destinations.remove(0);
         assert_eq!(dest.verdict.unwrap(), Verdict::Ok.view());
+    }
+
+    #[test]
+    fn metrics_follow_the_destinations() {
+        let toml = "[ingest]\nkey_env = \"K\"\n\
+                    [[destination]]\nname = \"one\"\npreset = \"null\"\n\
+                    [[destination]]\nname = \"two\"\npreset = \"null\"\n";
+        let config = Config::from_toml_str(toml, &|_| Some("test-key".into())).unwrap();
+        let status = StatusBoard::new(&config.destinations);
+        let bytes = |name| format!("rtmp_router_output_bytes_total{{destination=\"{name}\"}}");
+        assert!(
+            status
+                .metrics_text()
+                .contains(&format!("{} 0\n", bytes("one")))
+        );
+        status.update("one", |s| s.bytes_sent = 7);
+        assert!(
+            status
+                .metrics_text()
+                .contains(&format!("{} 7\n", bytes("one")))
+        );
+        // Removed destinations leave no series behind.
+        status.set_destinations(&config.destinations[1..], &HashSet::new());
+        let text = status.metrics_text();
+        assert!(!text.contains("destination=\"one\""), "{text}");
+        assert!(text.contains(&bytes("two")), "{text}");
     }
 
     #[test]
