@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp-router"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
