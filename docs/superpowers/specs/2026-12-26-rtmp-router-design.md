@@ -46,7 +46,7 @@ destination lets you test the OBS-to-router side without streaming to a live ser
 
 - Docker bridge networking, with 1935/tcp (ingest) and 8080/tcp (API, status page, metrics) published to the LAN.
   The API's host port is `${RTMP_ROUTER_API_PORT:-8088}`, as 8080 is already taken on tranquility.
-- `config.toml` is mounted read-only. Destination stream keys come from a gitignored `.env` file (or Docker secrets).
+- `config.toml` is mounted read-only, by mounting its folder. Destination stream keys come from a gitignored `.env` file (or Docker secrets).
 - The binary reads `--config <path>`, defaulting to `/etc/rtmp-router/config.toml`.
 
 ## Language and stack
@@ -451,7 +451,8 @@ for the compose `healthcheck`, because distroless has no shell or curl.
   `gcr.io/distroless/static:nonroot`.
 - `compose.yaml` for tranquility:
   - publishes 1935, and the API's 8080 on host port `${RTMP_ROUTER_API_PORT:-8088}`
-  - mounts `./config.toml:/etc/rtmp-router/config.toml:ro`
+  - mounts `./config:/etc/rtmp-router:ro`. It mounts the folder because a mounted file goes stale when an editor
+    saves by replacing it, and then a reload would not see the edit
   - sets `env_file: .env` and `restart: unless-stopped`
   - runs `healthcheck` with `["CMD", "/rtmp-router", "healthcheck"]`
   - if `record_path` is used, mounts a writable volume for it

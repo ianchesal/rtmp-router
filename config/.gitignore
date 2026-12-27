@@ -1,0 +1,3 @@
+# Your config.toml lives here. Nothing else in this folder is committed.
+*
+!.gitignore
