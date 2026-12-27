@@ -10,14 +10,14 @@ and a short OBS restart or network blip does not end the upstream streams.
 ## Quick start
 
 ```sh
-cp crates/rtmp-router/config.example.toml config.toml
+cp crates/rtmp-router/config.example.toml config/config.toml
 cp .env.example .env
 ```
 
 In `.env`, set `RTMP_ROUTER_INGEST_KEY` to a long random string (for example the output of
 `openssl rand -hex 16`).
 
-Every network destination in `config.toml` needs a non-empty key, **even with `enabled = false`**, or the
+Every network destination in `config/config.toml` needs a non-empty key, **even with `enabled = false`**, or the
 router stops at startup. For a first run, comment out the `soop`, `twitch` and `youtube` blocks and keep
 `test`. Then:
 
@@ -30,10 +30,13 @@ docker compose logs -f
 The status page is at `http://tranquility:8088/`. The host port is `RTMP_ROUTER_API_PORT` from `.env`
 (default 8088, because 8080 is already taken on tranquility). Inside the container the API stays on 8080.
 
-After editing `config.toml`, run `curl -X POST http://tranquility:8088/api/reload`, or
-`docker compose restart`. If your editor saves by replacing the file, the container keeps seeing the old one,
-so use the restart. Changes to `[ingest]` or `[api]` always need a restart. Changes to `.env` need
-`docker compose up -d`.
+After editing `config/config.toml`, click **Reload config** on the status page or run
+`curl -X POST http://tranquility:8088/api/reload`. Only the destinations you changed reconnect. Changes to
+`[ingest]` or `[api]` need `docker compose restart`, and changes to `.env` need `docker compose up -d`; both
+interrupt every stream.
+
+If your `config.toml` is still in the repo root, where earlier versions read it, move it before you update:
+`mv config.toml config/`.
 
 ## OBS setup
 
@@ -64,7 +67,7 @@ Null destination only (`soop`, `twitch` and `youtube` commented out):
 
 Then the real services, **one at a time**. For each: uncomment its block, set its key in `.env`, set
 `enabled = true` (the example has YouTube off), check the Twitch `server`, and run `docker compose up -d`
-(add `docker compose restart` if only `config.toml` changed).
+(or just reload if only `config.toml` changed).
 
 - [ ] SOOP: the destination reaches `publishing` and the stream shows on SOOP.
 - [ ] Twitch: the same, on Twitch.
@@ -77,7 +80,7 @@ across restarts.
 
 ## Configuration
 
-`config.toml` has `[ingest]`, `[api]`, optional `[defaults]`, and one `[[destination]]` per output; start from
+`config/config.toml` has `[ingest]`, `[api]`, optional `[defaults]`, and one `[[destination]]` per output; start from
 [the example](crates/rtmp-router/config.example.toml). Every destination field, with its type and default, is
 in the [destination field table](docs/superpowers/specs/2026-12-26-rtmp-router-design.md#destination-fields)
 of the design spec, and the built-in servers are under
