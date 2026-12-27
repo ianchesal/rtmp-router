@@ -277,7 +277,7 @@ Audio codec for every network preset: aac.
 hub through the **same queue and drop machinery** as a real output, so it exercises everything except the
 upstream socket. It then throws the frames away. Its status entry shows:
 - connection state (it goes `publishing` as soon as sequence headers arrive)
-- received bitrate (video and audio) and frame rate
+- received bitrate (video and audio, averaged over 10s) and frame rate (over 1s)
 - detected video and audio codecs
 - measured keyframe interval
 - dropped frames
@@ -361,7 +361,7 @@ open on the LAN could otherwise use the API. Clients which send no `Origin`, suc
 | Method / path | Purpose |
 |---|---|
 | `GET /` | Status page: one static HTML file built into the binary (`include_str!`). No frontend build step. It polls `/api/status` every second. |
-| `GET /api/status` | JSON: ingest state (idle / live / grace), plus per destination: state (`idle`, `connecting`, `publishing`, `reconnecting`, `disabled`, `refused`, `failed`), bitrate, queue span and bytes, dropped frames, reconnect count, last error and codec verdict |
+| `GET /api/status` | JSON: ingest state (idle / live / grace), plus per destination: state (`idle`, `connecting`, `publishing`, `reconnecting`, `disabled`, `refused`, `failed`), bitrate (averaged over 10s, so that keyframes don't make it swing) and frame rate (over 1s), queue span and bytes, dropped frames, reconnect count, last error and codec verdict |
 | `POST /api/destinations/{name}/enable` / `disable` | Runtime-only toggle. Disabling cleanly unpublishes the output. Enabling a `failed` destination clears its failure count and retries. |
 | `POST /api/reload` | Reread `config.toml` and diff it against the running config per destination. See below. |
 | `GET /metrics` | Prometheus metrics: `rtmp_router_ingest_*`, `rtmp_router_output_{bytes_total,dropped_frames_total,reconnects_total,queue_ms,state}{destination=…}` |

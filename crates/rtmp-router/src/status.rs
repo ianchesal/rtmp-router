@@ -13,7 +13,8 @@ use crate::verdict::Verdict;
 
 /// Twitch's video limit. Without transcoding it holds for every destination.
 const TWITCH_CAP_KBPS: u32 = 6000;
-const RATE_WINDOW: Duration = Duration::from_secs(1);
+const BITRATE_WINDOW: Duration = Duration::from_secs(10);
+const FPS_WINDOW: Duration = Duration::from_secs(1);
 
 /// How often the ingest and the outputs refresh what they report.
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -279,36 +280,56 @@ impl StatusBoard {
     }
 }
 
-/// Bitrate and frame rate over the last second.
+/// Bitrate over the last ten seconds and frame rate over the last one.
+///
+/// Keyframes are many times the size of other frames and come about every two seconds, so a bitrate over one
+/// second swings with them.
 #[derive(Default)]
 pub struct RateMeter {
     frames: VecDeque<(Instant, usize)>,
     bytes: usize,
+    /// When frames began to arrive, after none for a whole window.
+    since: Option<Instant>,
 }
 
 impl RateMeter {
     pub fn add(&mut self, now: Instant, bytes: usize) {
+        self.expire(now);
+        self.since.get_or_insert(now);
         self.frames.push_back((now, bytes));
         self.bytes += bytes;
-        self.expire(now);
     }
 
     pub fn kbps(&mut self, now: Instant) -> f64 {
         self.expire(now);
-        self.bytes as f64 * 8.0 / 1000.0 / RATE_WINDOW.as_secs_f64()
+        let Some(since) = self.since else {
+            return 0.0;
+        };
+        // Until the window fills, only the time covered so far counts.
+        let covered = now.duration_since(since).clamp(FPS_WINDOW, BITRATE_WINDOW);
+        self.bytes as f64 * 8.0 / 1000.0 / covered.as_secs_f64()
     }
 
     pub fn fps(&mut self, now: Instant) -> f64 {
         self.expire(now);
-        self.frames.len() as f64 / RATE_WINDOW.as_secs_f64()
+        let recent = self
+            .frames
+            .iter()
+            .rev()
+            .take_while(|(at, _)| now.duration_since(*at) < FPS_WINDOW)
+            .count();
+        recent as f64 / FPS_WINDOW.as_secs_f64()
     }
 
     fn expire(&mut self, now: Instant) {
         while let Some(&(at, bytes)) = self.frames.front()
-            && now.duration_since(at) >= RATE_WINDOW
+            && now.duration_since(at) >= BITRATE_WINDOW
         {
             self.frames.pop_front();
             self.bytes -= bytes;
+        }
+        if self.frames.is_empty() {
+            self.since = None;
         }
     }
 }
@@ -320,20 +341,56 @@ mod tests {
     use crate::verdict::Verdict;
 
     #[test]
-    fn rate_meter_covers_the_last_second() {
+    fn frame_rate_covers_the_last_second() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut meter = RateMeter::default();
-        assert_eq!((meter.kbps(at(0)), meter.fps(at(0))), (0.0, 0.0));
-        // 25 fps of 1000 byte frames for two seconds.
+        assert_eq!(meter.fps(at(0)), 0.0);
+        // 25 fps for two seconds.
         for i in 0..50 {
             meter.add(at(i * 40), 1000);
         }
         assert_eq!(meter.fps(at(1960)), 25.0);
-        assert_eq!(meter.kbps(at(1960)), 200.0);
         // Falls to nothing once frames stop.
         assert_eq!(meter.fps(at(2480)), 12.0);
-        assert_eq!((meter.kbps(at(3000)), meter.fps(at(3000))), (0.0, 0.0));
+        assert_eq!(meter.fps(at(3000)), 0.0);
+    }
+
+    #[test]
+    fn bitrate_is_steady_across_keyframes() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut meter = RateMeter::default();
+        // 25 fps with a keyframe ten times the size every two seconds: 236 kbps.
+        for i in 0..750 {
+            meter.add(at(i * 40), if i % 50 == 0 { 10_000 } else { 1000 });
+            if i >= 250 {
+                let kbps = meter.kbps(at(i * 40));
+                assert!((235.0..=237.0).contains(&kbps), "{kbps} at frame {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn bitrate_is_right_before_the_window_fills_and_after_a_gap() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut meter = RateMeter::default();
+        assert_eq!(meter.kbps(at(0)), 0.0);
+        // A lone frame is not divided by next to no time.
+        meter.add(at(0), 1000);
+        assert_eq!(meter.kbps(at(0)), 8.0);
+        for i in 1..50 {
+            meter.add(at(i * 40), 1000);
+        }
+        assert_eq!(meter.kbps(at(2000)), 200.0);
+        // Falls to nothing once frames stop.
+        assert_eq!(meter.kbps(at(12_000)), 0.0);
+        // Starts over, rather than counting the gap.
+        for i in 0..50 {
+            meter.add(at(60_000 + i * 40), 1000);
+        }
+        assert_eq!(meter.kbps(at(62_000)), 200.0);
     }
 
     #[test]

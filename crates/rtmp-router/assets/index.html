@@ -43,7 +43,7 @@
 <table id="destinations">
   <thead>
     <tr>
-      <th>Destination</th><th>State</th><th>Video / Audio kbps</th><th>fps</th><th>Queue</th>
+      <th>Destination</th><th>State</th><th>Video / Audio kbps (10s avg)</th><th>fps</th><th>Queue</th>
       <th>Dropped</th><th>Reconnects</th><th></th>
     </tr>
   </thead>
@@ -133,7 +133,7 @@ function updateRow(row, dest) {
   row.detected.textContent = formatDetected(dest.detected);
   row.error.textContent = dest.last_error ? "Last error: " + dest.last_error : "";
   row.verdict.replaceChildren();
-  if (dest.verdict) showVerdict(row.verdict, "", dest.verdict);
+  if (dest.verdict) showVerdict(row.verdict, "this destination", dest.verdict);
   row.presets.replaceChildren();
   for (const [preset, verdict] of dest.preset_verdicts || []) {
     showVerdict(row.presets, preset, verdict);
