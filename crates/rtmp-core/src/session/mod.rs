@@ -15,6 +15,9 @@ use crate::message::{Message, MessageError, UserControl};
 
 /// Window we advertise, and assume for the peer until it names its own.
 const WINDOW: u32 = 2_500_000;
+const LIMIT_HARD: u8 = 0;
+const LIMIT_SOFT: u8 = 1;
+const LIMIT_DYNAMIC: u8 = 2;
 
 /// Fatal to the connection.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -38,6 +41,9 @@ struct Link {
     peer_window: u32,
     /// `bytes_received` as of the last Ack.
     acked: u64,
+    /// Effective output bandwidth from the peer's Set Peer Bandwidth, and whether
+    /// the last applied limit was Hard (so Dynamic updates still take effect).
+    out_bandwidth: Option<(u32, bool)>,
 }
 
 impl Link {
@@ -48,6 +54,7 @@ impl Link {
             output: Vec::new(),
             peer_window: WINDOW,
             acked: 0,
+            out_bandwidth: None,
         }
     }
 
@@ -69,6 +76,7 @@ impl Link {
                 Message::SetChunkSize(n) => self.decoder.set_chunk_size(n),
                 Message::Abort(csid) => self.decoder.abort(csid),
                 Message::WindowAckSize(n) => self.peer_window = n,
+                Message::SetPeerBandwidth(size, limit) => self.set_peer_bandwidth(size, limit),
                 Message::UserControl(UserControl::PingRequest(n)) => {
                     self.send(Message::UserControl(UserControl::PingResponse(n)));
                 }
@@ -76,6 +84,22 @@ impl Link {
             }
         }
         Ok(None)
+    }
+
+    /// Applies Set Peer Bandwidth (RTMP 1.0 §5.4.5) and replies with Window Ack
+    /// Size when the effective limit changes.
+    fn set_peer_bandwidth(&mut self, size: u32, limit_type: u8) {
+        let next = match (limit_type, self.out_bandwidth) {
+            (LIMIT_HARD, _) => (size, true),
+            (LIMIT_SOFT, Some((current, _))) => (current.min(size), false),
+            (LIMIT_SOFT, None) => (size, false),
+            (LIMIT_DYNAMIC, None | Some((_, true))) => (size, true),
+            _ => return,
+        };
+        if self.out_bandwidth.map(|(w, _)| w) != Some(next.0) {
+            self.send(Message::WindowAckSize(next.0));
+        }
+        self.out_bandwidth = Some(next);
     }
 
     /// Sends an Ack if the peer's window has been received since the last one.

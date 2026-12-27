@@ -589,6 +589,34 @@ mod tests {
     }
 
     #[test]
+    fn set_peer_bandwidth_replies_with_window_ack_size() {
+        let mut peer = Peer::new();
+        // Initial Dynamic limit acts as Hard and sends WindowAckSize.
+        peer.send(Message::SetPeerBandwidth(2_500_000, 2));
+        assert_eq!(peer.received(), [Message::WindowAckSize(2_500_000)]);
+
+        // Same value again produces no redundant reply.
+        peer.send(Message::SetPeerBandwidth(2_500_000, 2));
+        assert!(peer.received().is_empty());
+
+        // Soft lowers the limit and sends WindowAckSize.
+        peer.send(Message::SetPeerBandwidth(1_000_000, 1));
+        assert_eq!(peer.received(), [Message::WindowAckSize(1_000_000)]);
+
+        // Soft cannot raise the limit.
+        peer.send(Message::SetPeerBandwidth(2_000_000, 1));
+        assert!(peer.received().is_empty());
+
+        // Dynamic after Soft is ignored.
+        peer.send(Message::SetPeerBandwidth(2_000_000, 2));
+        assert!(peer.received().is_empty());
+
+        // Hard overrides regardless of prior limit.
+        peer.send(Message::SetPeerBandwidth(3_000_000, 0));
+        assert_eq!(peer.received(), [Message::WindowAckSize(3_000_000)]);
+    }
+
+    #[test]
     fn publish_start_uses_the_created_stream() {
         let mut peer = Peer::new();
         peer.publish_requested();
