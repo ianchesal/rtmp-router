@@ -310,10 +310,12 @@ impl RtmpOutput {
             () = self.withdrawn(generation) => return End::StreamOver,
             socket = self.connect() => socket,
         };
+        let names = self.target.with_key(self.key.expose());
         let session = ClientSession::new(ClientConfig {
-            app: self.target.app.clone(),
-            tc_url: self.target.tc_url.clone(),
-            stream_name: self.key.expose().to_owned(),
+            app: names.app,
+            tc_url: names.tc_url,
+            stream_name: names.stream_name,
+            secrets: names.secrets,
             fourcc_list: fourcc_list(info),
             chunk_size: OUT_CHUNK_SIZE,
         });

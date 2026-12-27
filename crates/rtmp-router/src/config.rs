@@ -729,6 +729,17 @@ mod tests {
     }
 
     #[test]
+    fn key_placeholder_never_holds_the_key() {
+        let url =
+            |url| format!("name = \"a\"\npreset = \"custom\"\nkey_env = \"K\"\nurl = \"{url}\"\n");
+        let d = dest(&url("rtmp://h/obs?user=obs&pass={key}")).unwrap();
+        assert_eq!(target(&d).0.app, "obs?user=obs&pass={key}");
+        assert!(!format!("{d:?}").contains(target(&d).1.expose()));
+        let msg = error(dest(&url("rtmp://h/obs/{key}")));
+        assert!(msg.contains("\"a\": url: {key} is only"), "{msg}");
+    }
+
+    #[test]
     fn null_with_key_rejected() {
         for field in [
             "key_env = \"K\"",

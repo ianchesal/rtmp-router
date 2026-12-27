@@ -509,6 +509,7 @@ mod tests {
             app: "live".into(),
             tc_url: format!("rtmp://{addr}/live"),
             stream_name: "test-key".into(),
+            secrets: vec![],
             fourcc_list: None,
             chunk_size: 4096,
         });

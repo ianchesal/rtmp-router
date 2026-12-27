@@ -528,6 +528,21 @@ async fn publisher(router: &RouterHandle) -> Publisher {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn key_placeholder_puts_the_key_in_the_url() {
+    let sink = RecordingSink::start().await;
+    let url = sink.url() + "?user=obs&pass={key}";
+    let router = start_with("", &[destination("d", &url, "")], "p&ss").await;
+    let mut publisher = publisher(&router).await;
+    send_stream(&mut publisher, 1, 40).await;
+    let seen = sink.wait_seen(|s| s.first().is_some_and(|c| !c.is_empty()));
+    let expected = Seen::Publish {
+        app: "live?user=obs&pass=p%26ss".into(),
+        key: String::new(),
+    };
+    assert_eq!(seen.await[0][0], expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_generation_reconnects_with_a_new_burst() {
     let sink = RecordingSink::start().await;
     let router = start_outer("", &[destination("d", &sink.url(), "")]).await;
@@ -724,13 +739,15 @@ async fn keys_never_logged() {
     // A server URL can hold a token too.
     let (suffix, key) = ("?auth=SECRETTOKEN456", "SUPERSECRETKEY123");
     let failed = fail_against_closing_sink("logged", suffix, key).await;
+    let in_url = fail_against_closing_sink("inurl", "?pass={key}", "URLSECRETKEY789").await;
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     let failures = logs
         .lines()
         .filter(|l| l.contains("destination=logged") && l.contains("closed before publish start"));
     assert_eq!(failures.count(), 5, "{logs}");
-    for text in [logs, failed.to_string()] {
-        for secret in ["SUPERSECRETKEY123", "SECRETTOKEN456"] {
+    assert!(logs.contains("destination=inurl"), "{logs}");
+    for text in [logs, failed.to_string(), in_url.to_string()] {
+        for secret in ["SUPERSECRETKEY123", "SECRETTOKEN456", "URLSECRETKEY789"] {
             assert!(!text.contains(secret), "{text}");
         }
     }
