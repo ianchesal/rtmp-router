@@ -5,26 +5,104 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>rtmp-router</title>
 <style>
-  :root { color-scheme: light dark; --line: #8884; --dim: #888; }
-  body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem; }
-  header { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#fff, #131415);
+    --text: light-dark(#17191a, #ecedee);
+    --dim: light-dark(#5c6265, #9ba1a4);
+    --line: light-dark(#dcdfe0, #303436);
+    --control: light-dark(#f1f3f3, #24282a);
+    --control-hover: light-dark(#e4e7e8, #31373a);
+    --control-line: light-dark(#8b9295, #697175);
+    --good: light-dark(#cfeee7, #17423a);
+    --warn: light-dark(#f7e0ab, #573f0c);
+    --bad: light-dark(#f8cfcf, #632325);
+    --neutral: light-dark(#e6e9ea, #2d3234);
+    --error-text: light-dark(#b3261e, #ff8f87);
+    --focus: light-dark(#0b7a66, #5fd3bc);
+  }
+  * { box-sizing: border-box; }
+  body {
+    font: 14px/1.45 system-ui, sans-serif; margin: 0 auto; padding: 1.5rem; max-width: 80rem;
+    background: var(--bg); color: var(--text);
+  }
+  header { display: flex; align-items: center; gap: .5rem 1rem; flex-wrap: wrap; }
   h1 { font-size: 1.3rem; margin: 0; }
-  button { font: inherit; padding: .25rem .8rem; cursor: pointer; }
-  #ingest { border: 1px solid var(--line); border-radius: 6px; padding: .6rem 1rem; margin: 1rem 0; }
-  #ingest span + span { margin-left: 1.5rem; }
-  .scroll { overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .35rem .6rem; vertical-align: top; }
-  th { color: var(--dim); font-weight: 500; }
+  button {
+    font: inherit; font-weight: 500; min-height: 2.25rem; padding: .25rem .9rem; cursor: pointer;
+    color: inherit; background: var(--control); border: 1px solid var(--control-line); border-radius: 6px;
+  }
+  button:hover { background: var(--control-hover); }
+  button:active { border-color: var(--text); }
+  button[aria-busy="true"] { cursor: progress; opacity: .6; }
+  button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  #ingest {
+    display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1.5rem; min-height: 2.75rem;
+    border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; margin: 1rem 0 1.25rem;
+    font-variant-numeric: tabular-nums;
+  }
+  #ingest span:empty { display: none; }
+  /* Fixed, so the columns stay put while the numbers change. */
+  table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+  table[hidden] { display: none; }
+  th, td { text-align: left; padding: .6rem .75rem; vertical-align: top; }
+  th { color: var(--dim); font-weight: 500; padding-block: .35rem; vertical-align: bottom; }
+  th small { display: block; font-size: .75rem; font-weight: 400; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  th:nth-child(2) { width: 8.5rem; }
+  th:nth-child(3) { width: 9rem; }
+  th:nth-child(4) { width: 4rem; }
+  th:nth-child(5) { width: 7rem; }
+  th:nth-child(6) { width: 6.5rem; }
+  th:nth-child(7) { width: 7rem; }
+  th:nth-child(8) { width: 7rem; }
   tbody tr:first-child td { border-top: 1px solid var(--line); }
-  td.num { font-variant-numeric: tabular-nums; }
+  .name { overflow-wrap: anywhere; }
+  .action { text-align: right; padding-block: .35rem; }
+  .action button { width: 5.5rem; }
+  .num small { display: block; color: var(--dim); font-size: .8rem; font-weight: 400; }
+  .quiet, .preset, .detected { color: var(--dim); }
+  .attention { font-weight: 600; }
+  .attention span { background: var(--warn); border-radius: 4px; padding: .1rem .4rem; margin-right: -.4rem; }
   tr.detail td { padding-top: 0; }
-  tr.detail div:empty { display: none; }
-  .badge { display: inline-block; border-radius: 4px; padding: 0 .45rem; background: #8883; }
-  .publishing, .live, .ok { background: #2a93; }
-  .connecting, .reconnecting, .grace, .warn { background: #c8880055; }
-  .failed, .refused { background: #d3333355; }
-  .error { color: #d33; }
+  tr.detail td > div { margin-top: .3rem; overflow-wrap: anywhere; }
+  tr.detail td > div:first-child { margin-top: 0; }
+  tr.detail td > div:empty { display: none; }
+  tr.detail:not(:has(div:not(:empty))) { display: none; }
+  .verdicts { display: flex; flex-wrap: wrap; gap: .3rem 1.1rem; }
+  .verdicts .full { flex-basis: 100%; }
+  .badge { display: inline-block; border-radius: 4px; padding: 0 .45rem; background: var(--neutral); }
+  .publishing, .live, .ok { background: var(--good); }
+  .connecting, .reconnecting, .grace, .warn { background: var(--warn); }
+  .failed, .refused { background: var(--bad); }
+  .error { color: var(--error-text); }
+  .stale #ingest, .stale table { opacity: .5; }
+  #placeholder { color: var(--dim); margin: 1.25rem .75rem; text-wrap: balance; }
+  #placeholder:empty { display: none; }
+
+  /* Too narrow for eight columns: each destination becomes a block with labelled numbers. */
+  @media (max-width: 60rem) {
+    body { padding: 1rem; }
+    table, tbody, tr, td { display: block; }
+    thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    tbody { border-top: 1px solid var(--line); padding: .85rem 0; }
+    tbody tr:first-child { display: grid; grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr)); gap: .6rem 1rem; }
+    tbody tr:first-child td { border: 0; padding: 0; }
+    td.name, td.state, td.action { grid-column: 1 / -1; }
+    td.name { padding-right: 7rem !important; }
+    td.state { margin-top: -.3rem; }
+    td.action { position: absolute; right: 0; top: .85rem; }
+    tbody { position: relative; }
+    td.num { text-align: left; }
+    td.num::before { content: attr(data-label); display: block; color: var(--dim); font-size: .8rem; font-weight: 400; }
+    td.num small:empty { display: none; }
+    .attention span { margin: 0 0 0 -.4rem; }
+    tr.detail td { padding: .6rem 0 0; }
+    #placeholder { margin-inline: 0; }
+  }
+  @media (pointer: coarse) {
+    button { min-height: 2.75rem; }
+  }
 </style>
 </head>
 <body>
@@ -32,28 +110,38 @@
   <h1>rtmp-router</h1>
   <button id="reload" type="button">Reload config</button>
   <span id="notice" role="status"></span>
-  <span id="offline" class="error" hidden>cannot reach the router; values are stale</span>
+  <span id="offline" class="error" role="alert" hidden></span>
 </header>
 <section id="ingest">
   <span>Ingest <b id="ingest-state" class="badge">…</b></span>
+  <span id="ingest-hint" class="quiet"></span>
   <span id="ingest-remote"></span>
   <span id="ingest-rate"></span>
 </section>
-<div class="scroll">
-<table id="destinations">
-  <thead>
-    <tr>
-      <th>Destination</th><th>State</th><th>Video / Audio kbps (10s avg)</th><th>fps</th><th>Queue</th>
-      <th>Dropped</th><th>Reconnects</th><th></th>
+<table id="destinations" role="table" hidden>
+  <thead role="rowgroup">
+    <tr role="row">
+      <th role="columnheader">Destination</th>
+      <th role="columnheader">State</th>
+      <th role="columnheader" class="num">Video / Audio <small>kbps, 10s avg</small></th>
+      <th role="columnheader" class="num">fps</th>
+      <th role="columnheader" class="num">Queue</th>
+      <th role="columnheader" class="num">Dropped</th>
+      <th role="columnheader" class="num">Reconnects</th>
+      <th role="columnheader" aria-label="Action"></th>
     </tr>
   </thead>
 </table>
-</div>
+<p id="placeholder">Loading…</p>
 <script>
 "use strict";
 // Everything from the server goes into the page as text, never as markup.
 const byId = (id) => document.getElementById(id);
 const rows = new Map();
+const LABELS = ["Video / Audio", "fps", "Queue", "Dropped", "Reconnects"];
+// Further behind than this, a destination is not keeping up.
+const SLOW_QUEUE_MS = 1000;
+let loaded = false;
 
 function element(tag, parent, className) {
   const node = document.createElement(tag);
@@ -67,26 +155,43 @@ function badge(node, value) {
   node.className = "badge " + value;
 }
 
+// Table parts have explicit roles, as the narrow layout's `display` drops the built-in ones.
+function cell(row, className) {
+  const node = element("td", row, className);
+  node.setAttribute("role", "cell");
+  return node;
+}
+
+function tableRow(body, className) {
+  const node = element("tr", body, className);
+  node.setAttribute("role", "row");
+  return node;
+}
+
 // Rows are built once and then updated, so a button stays put while clicked.
 function createRow(name) {
   const body = element("tbody");
-  const main = element("tr", body);
-  const title = element("td", main);
+  body.setAttribute("role", "rowgroup");
+  const main = tableRow(body);
+  const title = cell(main, "name");
   element("b", title).textContent = name;
-  const preset = element("div", title);
-  const state = element("span", element("td", main));
-  const numbers = [0, 1, 2, 3, 4].map(() => element("td", main, "num"));
-  const button = element("button", element("td", main));
+  const preset = element("div", title, "preset");
+  const state = element("span", cell(main, "state"));
+  const numbers = LABELS.map((label) => {
+    const node = cell(main, "num");
+    node.dataset.label = label;
+    return { cell: node, text: element("span", node), note: element("small", node) };
+  });
+  const button = element("button", cell(main, "action"));
   button.type = "button";
-  const detail = element("td", element("tr", body, "detail"));
+  const detail = cell(tableRow(body, "detail"));
   detail.colSpan = 8;
-  const detected = element("div", detail, "detected");
   const error = element("div", detail, "error");
-  const verdict = element("div", detail);
-  const presets = element("div", detail);
-  const row = { body, preset, state, numbers, button, detected, error, verdict, presets };
+  const detected = element("div", detail, "detected");
+  const verdicts = element("div", detail, "verdicts");
+  const row = { body, preset, state, numbers, button, detected, error, verdicts };
   button.addEventListener("click", () => {
-    post("/api/destinations/" + encodeURIComponent(name) + "/" + row.action);
+    post(button, "/api/destinations/" + encodeURIComponent(name) + "/" + row.action);
   });
   rows.set(name, row);
   return row;
@@ -108,46 +213,68 @@ function formatDetected(info) {
 }
 
 function showVerdict(parent, label, verdict) {
-  const line = element("div", parent);
+  const line = element("div", parent, verdict.messages.length ? "full" : "");
   badge(element("span", line), verdict.level);
   const text = [label, verdict.messages.join("; ")].filter(Boolean).join(": ");
   line.append(" " + text);
 }
 
+// Attention is for numbers which mean trouble. Quiet ones say nothing is wrong.
+function showNumber(number, text, tone) {
+  number.text.textContent = text;
+  number.cell.className = "num " + tone;
+}
+
 function updateRow(row, dest) {
   const canEnable = dest.state === "disabled" || dest.state === "failed";
   row.action = canEnable ? "enable" : "disable";
-  row.preset.textContent = dest.preset;
+  row.preset.textContent = dest.preset === dest.name.toLowerCase() ? "" : dest.preset;
   badge(row.state, dest.state);
-  const values = [
-    Math.round(dest.video_kbps) + " / " + Math.round(dest.audio_kbps),
-    Math.round(dest.fps),
-    dest.queue_ms + " ms / " + formatBytes(dest.queue_bytes),
-    dest.dropped_frames,
-    dest.reconnects,
-  ];
-  values.forEach((value, i) => { row.numbers[i].textContent = value; });
-  row.button.textContent =
+
+  const sending = dest.state === "publishing";
+  const count = (value) => value ? "attention" : "quiet";
+  const [rate, fps, queue, dropped, reconnects] = row.numbers;
+  showNumber(rate, sending ?
+    Math.round(dest.video_kbps) + " / " + Math.round(dest.audio_kbps) : "–", sending ? "" : "quiet");
+  showNumber(fps, sending ? Math.round(dest.fps) : "–", sending ? "" : "quiet");
+  showNumber(queue, dest.queue_ms + " ms",
+    dest.queue_ms >= SLOW_QUEUE_MS ? "attention" : dest.queue_ms ? "" : "quiet");
+  queue.note.textContent = dest.queue_bytes ? formatBytes(dest.queue_bytes) : "";
+  showNumber(dropped, dest.dropped_frames, count(dest.dropped_frames));
+  showNumber(reconnects, dest.reconnects, count(dest.reconnects));
+
+  const action =
     dest.state === "disabled" ? "Enable" :
     dest.state === "failed" ? "Retry" : "Disable";
+  row.button.textContent = action;
+  row.button.setAttribute("aria-label", action + " " + dest.name);
   row.detected.textContent = formatDetected(dest.detected);
   row.error.textContent = dest.last_error ? "Last error: " + dest.last_error : "";
-  row.verdict.replaceChildren();
-  if (dest.verdict) showVerdict(row.verdict, "this destination", dest.verdict);
-  row.presets.replaceChildren();
-  for (const [preset, verdict] of dest.preset_verdicts || []) {
-    showVerdict(row.presets, preset, verdict);
-  }
+  const verdicts = [...dest.preset_verdicts || []];
+  if (dest.verdict) verdicts.unshift(["this destination", dest.verdict]);
+  // Those with something to say come first; the rest share a line.
+  verdicts.sort(([, a], [, b]) => !!b.messages.length - !!a.messages.length);
+  row.verdicts.replaceChildren();
+  for (const [label, verdict] of verdicts) showVerdict(row.verdicts, label, verdict);
 }
+
+const INGEST_HINTS = {
+  idle: "Nothing is streaming in. Start streaming in OBS.",
+  grace: "The stream stopped. Destinations stay connected for a moment in case it comes back.",
+};
 
 function show(status) {
   const ingest = status.ingest;
   badge(byId("ingest-state"), ingest.state);
   byId("ingest-remote").textContent = ingest.remote || "";
-  byId("ingest-rate").textContent = "video " + Math.round(ingest.video_kbps) +
-    " kbps, audio " + Math.round(ingest.audio_kbps) + " kbps";
+  byId("ingest-hint").textContent = INGEST_HINTS[ingest.state] || "";
+  byId("ingest-rate").textContent = ingest.state !== "live" ? "" :
+    "video " + Math.round(ingest.video_kbps) + " kbps, audio " + Math.round(ingest.audio_kbps) + " kbps";
 
   const table = byId("destinations");
+  table.hidden = !status.destinations.length;
+  byId("placeholder").textContent = status.destinations.length ? "" :
+    "No destinations yet. Add a [[destination]] block to config.toml, then click Reload config.";
   const names = new Set(status.destinations.map((d) => d.name));
   for (const [name, row] of rows) {
     if (!names.has(name)) {
@@ -169,16 +296,31 @@ async function refresh() {
     const reply = await fetch("/api/status", { signal: AbortSignal.timeout(5000) });
     if (!reply.ok) throw new Error(reply.status);
     show(await reply.json());
-    byId("offline").hidden = true;
+    loaded = true;
+    showOffline(false);
   } catch {
-    byId("offline").hidden = false;
+    showOffline(true);
   }
 }
 
-async function post(path) {
+function showOffline(offline) {
+  const notice = byId("offline");
+  if (notice.hidden === !offline) return;
+  notice.hidden = !offline;
+  notice.textContent = !offline ? "" : loaded ?
+    "Cannot reach the router. These values are out of date; retrying every second." :
+    "Cannot reach the router. Retrying every second.";
+  if (offline && !loaded) byId("placeholder").textContent = "";
+  document.body.classList.toggle("stale", offline);
+}
+
+async function post(button, path) {
   const notice = byId("notice");
   notice.textContent = "";
   notice.className = "";
+  // Not `disabled`, which would lose the keyboard focus.
+  if (button.ariaBusy === "true") return;
+  button.ariaBusy = "true";
   try {
     const reply = await fetch(path, { method: "POST" });
     if (!reply.ok) {
@@ -191,6 +333,7 @@ async function post(path) {
     notice.className = "error";
   }
   await refresh();
+  button.ariaBusy = "false";
 }
 
 // What a reload did, leaving out the lists which are empty.
@@ -201,7 +344,7 @@ function summary(plan) {
   return "Reloaded. " + parts.join("; ");
 }
 
-byId("reload").addEventListener("click", () => post("/api/reload"));
+byId("reload").addEventListener("click", (event) => post(event.currentTarget, "/api/reload"));
 
 async function poll() {
   await refresh();
