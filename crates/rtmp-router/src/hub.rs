@@ -5,10 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
-use rtmp_core::VideoCodec;
 use rtmp_core::amf0::{self, Amf0Value};
 use rtmp_core::chunk::MAX_MESSAGE_LEN;
-use rtmp_core::flv::{FlvError, VideoTagInfo, parse_audio_tag, parse_video_tag};
+use rtmp_core::flv::{FlvError, parse_audio_tag, parse_video_tag};
 use tokio::sync::{Notify, watch};
 
 use crate::media::{FrameKind, MediaFrame};
@@ -16,11 +15,6 @@ use crate::queue::{OutputQueue, QueueLimits};
 use crate::stream_info::StreamInfo;
 
 const DEFAULT_FRAME_INTERVAL_MS: u32 = 33;
-/// Legacy AVC packet type of an end of sequence.
-const LEGACY_END_OF_SEQUENCE: u8 = 2;
-/// Enhanced RTMP video packet types which carry no picture.
-const EX_SEQUENCE_END: u8 = 2;
-const EX_METADATA: u8 = 4;
 /// Indexes into [`Hub::headers`].
 const VIDEO: usize = 0;
 const AUDIO: usize = 1;
@@ -243,12 +237,12 @@ impl Hub {
         let tag = parse_video_tag(&payload)?;
         // Swallowed: OBS's stop footer is stamped zero, and an output must not
         // end its upstream sequence while the stream may still resume.
-        if is_sequence_end(tag, &payload) {
+        if tag.is_sequence_end {
             return Ok(());
         }
         self.state.info.video = Some(tag.codec);
         self.state.info.ex_video = tag.is_ex_header;
-        let is_coded = !tag.is_sequence_header && !is_ex_metadata(tag, &payload);
+        let is_coded = !tag.is_sequence_header && !tag.is_metadata;
         let is_keyframe = is_coded && tag.is_keyframe;
         if is_coded {
             self.observe_video(ts, is_keyframe);
@@ -462,24 +456,6 @@ impl Hub {
     }
 }
 
-fn is_sequence_end(tag: VideoTagInfo, payload: &[u8]) -> bool {
-    if tag.is_ex_header {
-        ex_packet_type(payload) == Some(EX_SEQUENCE_END)
-    } else {
-        // Only AVC has a packet type byte.
-        tag.codec == VideoCodec::H264 && payload.get(1) == Some(&LEGACY_END_OF_SEQUENCE)
-    }
-}
-
-/// Ex-header metadata carries no picture, though it may be flagged a keyframe.
-fn is_ex_metadata(tag: VideoTagInfo, payload: &[u8]) -> bool {
-    tag.is_ex_header && ex_packet_type(payload) == Some(EX_METADATA)
-}
-
-fn ex_packet_type(payload: &[u8]) -> Option<u8> {
-    payload.first().map(|b| b & 0x0f)
-}
-
 /// The time from `earlier` to `later`, allowing for wrapping. `None` if `later`
 /// is not after `earlier`.
 fn forward_gap(earlier: u32, later: u32) -> Option<u32> {
@@ -491,8 +467,8 @@ fn forward_gap(earlier: u32, later: u32) -> Option<u32> {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use rtmp_core::AudioCodec;
     use rtmp_core::amf0;
+    use rtmp_core::{AudioCodec, VideoCodec};
 
     use super::*;
     use crate::media::FrameKind;

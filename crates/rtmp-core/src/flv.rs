@@ -41,6 +41,8 @@ pub struct VideoTagInfo {
     pub codec: VideoCodec,
     pub is_keyframe: bool,
     pub is_sequence_header: bool,
+    pub is_sequence_end: bool,
+    pub is_metadata: bool,
     pub is_ex_header: bool,
 }
 
@@ -62,17 +64,21 @@ pub enum FlvError {
 
 const FRAME_KEY: u8 = 1;
 const PACKET_SEQUENCE_START: u8 = 0;
+const PACKET_SEQUENCE_END: u8 = 2;
+const PACKET_METADATA: u8 = 4;
 const PACKET_MULTITRACK: u8 = 6;
 const LEGACY_AVC: u8 = 7;
 const SOUND_AAC: u8 = 10;
 /// AVC and AAC packet type of a sequence header.
 const SEQUENCE_HEADER: u8 = 0;
+/// Legacy AVC packet type of an end of sequence.
+const LEGACY_SEQUENCE_END: u8 = 2;
 
 /// Reads the header of an FLV video tag body.
 pub fn parse_video_tag(p: &[u8]) -> Result<VideoTagInfo, FlvError> {
     let &first = p.first().ok_or(FlvError::Empty)?;
     let is_ex_header = first & 0x80 != 0;
-    let (codec, is_keyframe, is_sequence_header) = if is_ex_header {
+    let (codec, is_keyframe, is_sequence_header, is_sequence_end, is_metadata) = if is_ex_header {
         let packet_type = first & 0x0f;
         // A multitrack header has no single FourCC at this position.
         if packet_type == PACKET_MULTITRACK {
@@ -89,6 +95,8 @@ pub fn parse_video_tag(p: &[u8]) -> Result<VideoTagInfo, FlvError> {
             codec,
             (first >> 4) & 0x07 == FRAME_KEY,
             packet_type == PACKET_SEQUENCE_START,
+            packet_type == PACKET_SEQUENCE_END,
+            packet_type == PACKET_METADATA,
         )
     } else {
         let is_keyframe = first >> 4 == FRAME_KEY;
@@ -99,15 +107,25 @@ pub fn parse_video_tag(p: &[u8]) -> Result<VideoTagInfo, FlvError> {
                     VideoCodec::H264,
                     is_keyframe,
                     packet_type == SEQUENCE_HEADER,
+                    packet_type == LEGACY_SEQUENCE_END,
+                    false,
                 )
             }
-            id => (VideoCodec::Other(id.into()), is_keyframe, false),
+            id => (
+                VideoCodec::Other(id.into()),
+                is_keyframe,
+                false,
+                false,
+                false,
+            ),
         }
     };
     Ok(VideoTagInfo {
         codec,
         is_keyframe,
         is_sequence_header,
+        is_sequence_end,
+        is_metadata,
         is_ex_header,
     })
 }
@@ -137,6 +155,8 @@ mod tests {
             codec,
             is_keyframe: key,
             is_sequence_header: seq,
+            is_sequence_end: false,
+            is_metadata: false,
             is_ex_header: ex,
         }
     }
@@ -185,6 +205,28 @@ mod tests {
             parse_video_tag(&ex(2, 1, b"av01")),
             Ok(video(VideoCodec::Av1, false, false, true))
         );
+    }
+
+    #[test]
+    fn legacy_avc_sequence_end() {
+        let info = parse_video_tag(&[0x17, 0x02, 0, 0, 0]).unwrap();
+        assert_eq!(info.codec, VideoCodec::H264);
+        assert!(info.is_sequence_end);
+        assert!(!info.is_sequence_header);
+        assert!(!info.is_metadata);
+    }
+
+    #[test]
+    fn ex_header_sequence_end_and_metadata() {
+        let end = parse_video_tag(&ex(1, 2, b"hvc1")).unwrap();
+        assert_eq!(end.codec, VideoCodec::Hevc);
+        assert!(end.is_sequence_end);
+        assert!(!end.is_metadata);
+
+        let meta = parse_video_tag(&ex(1, 4, b"hvc1")).unwrap();
+        assert_eq!(meta.codec, VideoCodec::Hevc);
+        assert!(meta.is_metadata);
+        assert!(!meta.is_sequence_end);
     }
 
     #[test]
