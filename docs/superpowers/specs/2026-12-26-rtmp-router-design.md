@@ -452,9 +452,15 @@ for the compose `healthcheck`, because distroless has no shell or curl.
   - runs `healthcheck` with `["CMD", "/rtmp-router", "healthcheck"]`
   - if `record_path` is used, mounts a writable volume for it
 - `.gitignore` covers `target/`, `.env` and `*.flv`. `.env.example` is committed.
-- Private GitHub repo `ianchesal/rtmp-router` with an MIT license.
-- GitHub Actions runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
-  (with ffmpeg installed), and builds the Docker image. Pushing the image to a registry is out of scope for v1.
+- Public GitHub repo `ianchesal/rtmp-router` with an MIT license.
+- GitHub Actions (`ci.yml`) runs three jobs on pull requests and on `main`: `lint` (`cargo fmt --check`, `cargo clippy
+  --all-targets -- -D warnings` and the dependency-tree check), `test` (`cargo test` with ffmpeg installed) and
+  `docker` (builds the image).
+- Rulesets on `main` require a pull request with one approval and those three checks passing on an up-to-date
+  branch. Admins can bypass them. Force-pushes and deletion are blocked.
+- Pushing a `v*` tag (`release.yml`) publishes the image to `ghcr.io/ianchesal/rtmp-router` and creates a GitHub
+  Release. The tag must match the workspace version in `Cargo.toml`.
+- Dependabot proposes Cargo, GitHub Actions and Docker updates weekly.
 
 ## Build order
 

@@ -64,9 +64,15 @@ It runs locally in Docker on `tranquility`.
 
 - TLS is rustls with the `ring` provider only. Both `cargo tree -i openssl` and `cargo tree -i aws-lc-rs` must print
   nothing.
-- The Rust version is pinned in four places: `rust-toolchain.toml`, the `Dockerfile` (twice: `RUSTUP_TOOLCHAIN`
-  and `rustup toolchain install`) and `.github/workflows/ci.yml`. Bump all four together. The Dockerfile starts from
-  `rust:1.100` only because no `rust:1.101` image exists yet.
+- The Rust version is pinned in five places: `rust-toolchain.toml`, the `Dockerfile` (twice: `RUSTUP_TOOLCHAIN`
+  and `rustup toolchain install`) and `.github/workflows/ci.yml` (twice: `lint` and `test`). Bump all five together. The
+  Dockerfile starts from `rust:1.100` only because no `rust:1.101` image exists yet.
+
+## CI and releases
+
+- The CI job names `lint`, `test` and `docker` are the required checks in the `require-status-check` ruleset on
+  `main`. Rename a job and the ruleset together, or no PR can merge.
+- Releases are cut by pushing a `v*` tag that matches the workspace version (README, "Cutting a release").
 
 ## Commits
 

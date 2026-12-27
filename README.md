@@ -105,6 +105,8 @@ The container healthcheck queries `http://127.0.0.1:8080/api/status`, so leave `
 
 ## Security notes
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 - **The API has no authentication, by design.** Anyone who can reach the port can read status and metrics,
   switch destinations and reload the config.
 - A POST whose `Origin` names another host is rejected, so an ordinary web page open in a LAN browser cannot
@@ -130,6 +132,21 @@ without them.
 ```sh
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
+
+`main` takes changes through pull requests, which need an approval and passing `lint`, `test` and `docker` checks.
+Repository admins can bypass this. Dependabot proposes dependency updates weekly.
+
+## Cutting a release
+
+Releases are tag-driven. Pushing a `v*` tag runs `.github/workflows/release.yml`, which checks that the tag
+matches the version in `Cargo.toml`, pushes a Docker image (linux/amd64) to `ghcr.io/ianchesal/rtmp-router`
+tagged `X.Y.Z`, `X.Y` and `latest`, and creates a GitHub Release with generated notes.
+
+1. Set `version` under `[workspace.package]` in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
+2. Merge that to `main` as `chore: bump version to X.Y.Z`.
+3. Tag the merged commit: `git switch main && git pull && git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+Published releases are immutable, so fix a bad one by releasing a new version.
 
 ## License
 

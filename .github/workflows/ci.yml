@@ -1,25 +1,26 @@
-name: CI
+name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
+# The job names are the required status checks on main; rename both together.
 jobs:
-  check:
+  lint:
+    name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.101
         with:
           components: rustfmt, clippy
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - name: No OpenSSL or aws-lc-rs in the dependency tree
         run: |
           for crate in openssl aws-lc-rs; do
@@ -31,8 +32,19 @@ jobs:
             grep -q 'did not match any packages' <<<"$out" || { echo "$out"; exit 1; }
           done
 
-  docker:
+  test:
+    name: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.101
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: cargo test --locked
+
+  docker:
+    name: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - run: docker build .
