@@ -13,12 +13,34 @@ and a short OBS restart or network blip does not end the upstream streams.
 You need an x86-64 machine with Docker Compose on the same network as OBS. In this README, `ROUTER` stands for
 its host name or IP address.
 
-1. Create your config and secrets files. Git ignores both.
+1. In an empty folder, download the example config and secrets files:
 
    ```sh
-   cp crates/rtmp-router/config.example.toml config/config.toml
-   cp .env.example .env
+   mkdir config
+   base=https://raw.githubusercontent.com/ianchesal/rtmp-router/v1.0.0
+   curl -fsSL "$base/crates/rtmp-router/config.example.toml" -o config/config.toml
+   curl -fsSL "$base/.env.example" -o .env
    ```
+
+   Next to them, create `compose.yaml`:
+
+   ```yaml
+   services:
+     rtmp-router:
+       image: ghcr.io/ianchesal/rtmp-router:1.0
+       ports:
+         - "1935:1935"
+         - "${RTMP_ROUTER_API_PORT:-8088}:8080"
+       volumes:
+         - ./config:/etc/rtmp-router:ro
+       env_file: .env
+       restart: unless-stopped
+       healthcheck:
+         test: ["CMD", "/rtmp-router", "healthcheck"]
+         interval: 30s
+   ```
+
+   To build the image yourself instead, see [Building from source](#building-from-source).
 
 2. In `.env`, set `RTMP_ROUTER_INGEST_KEY` to a long random string, for example the output of
    `openssl rand -hex 16`.
@@ -29,7 +51,7 @@ its host name or IP address.
 4. Start it:
 
    ```sh
-   docker compose up -d --build
+   docker compose up -d
    docker compose ps        # "healthy" after about 30s
    docker compose logs -f
    ```
@@ -40,6 +62,27 @@ its host name or IP address.
 6. [Add your real destinations](#destinations), one at a time.
 
 To use another port for the status page, set `RTMP_ROUTER_API_PORT` in `.env`.
+
+### Building from source
+
+Clone the repo, which has its own `compose.yaml`, and replace step 1 with:
+
+```sh
+cp crates/rtmp-router/config.example.toml config/config.toml
+cp .env.example .env
+```
+
+Git ignores both files. In step 4, start it with `docker compose up -d --build`.
+
+### Image tags
+
+| Tag | What you get |
+|---|---|
+| `1.0.0` | exactly that release |
+| `1.0` | the newest 1.0.x release |
+| `latest` | the newest release |
+
+All [releases](https://github.com/ianchesal/rtmp-router/releases) are for x86-64 (linux/amd64) only.
 
 ## OBS setup
 
@@ -152,8 +195,8 @@ the same checks as the built-in presets.
 A `null` destination goes through the same queue as a real one and then discards the stream. It also shows whether
 your OBS settings suit SOOP, Twitch and YouTube.
 
-To record what OBS sends, set `record_path = "/recordings/test.flv"` on it, uncomment the
-`./recordings:/recordings` volume in `compose.yaml`, and create `recordings/` writable by uid 65532.
+To record what OBS sends, set `record_path = "/recordings/test.flv"` on it, add
+`- ./recordings:/recordings` under `volumes` in `compose.yaml`, and create `recordings/` writable by uid 65532.
 
 ## Applying changes
 
@@ -162,7 +205,8 @@ To record what OBS sends, set `record_path = "/recordings/test.flv"` on it, unco
 | a destination or `[defaults]` in `config.toml`, or a `key_file` | click **Reload config** | only the destinations that changed |
 | `[ingest]` or `[api]` in `config.toml` | `docker compose restart` | every stream |
 | `.env` or `compose.yaml` | `docker compose up -d` | every stream |
-| the router itself, to update it | `git pull && docker compose up -d --build` | every stream |
+| the router itself, to update it | `docker compose pull && docker compose up -d` | every stream |
+| the same, when building from source | `git pull && docker compose up -d --build` | every stream |
 
 Enable and Disable are not saved: after a restart, each destination goes back to its `enabled` setting.
 
@@ -262,6 +306,7 @@ matches the version in `Cargo.toml`, pushes a Docker image (linux/amd64) to `ghc
 tagged `X.Y.Z`, `X.Y` and `latest`, and creates a GitHub Release with generated notes.
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
+   Update the version in the README quick start: the download URL, the image tag and the tag table.
 2. Merge that to `main` as `chore: bump version to X.Y.Z`.
 3. Tag the merged commit: `git switch main && git pull && git tag vX.Y.Z && git push origin vX.Y.Z`.
 
