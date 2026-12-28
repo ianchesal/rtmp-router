@@ -68,7 +68,7 @@ Tailscale ignores packets that aren't authenticated.
 | AWS access from the server | One instance role, which can only run the emergency console. IMDSv2 is required, with a hop limit of 1, so the container can't use the metadata service. |
 | Container | Pinned by digest, non-root, read-only root filesystem, all capabilities dropped, `no-new-privileges`, and limits on memory, processes and log size. |
 | Disk | Encrypted, and deleted with the instance. |
-| Tailnet policy | The owner's devices can reach each other, and the server on 22, 1935 and 8088 only. The server can open connections to **nothing** on the tailnet. |
+| Tailnet policy | The owner's devices can reach each other and the server, as in Tailscale's default policy. The server can open connections to **nothing** on the tailnet. |
 
 Notes:
 
