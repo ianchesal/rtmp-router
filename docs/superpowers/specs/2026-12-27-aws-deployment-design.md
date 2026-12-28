@@ -157,7 +157,8 @@ therefore created once by hand.
 ## `up`
 
 1. **Check first, change nothing.** The tools are installed; 1Password, AWS and Tailscale all respond; the config check
-   passes; every key reference resolves; and the home address is found. Nothing may be left from an earlier server,
+   passes; every key reference resolves; and the home address is found. If 1Password isn't signed in, `up` runs
+   `op signin` first, as `push` and `down` do too. Nothing may be left from an earlier server,
    either in Terraform's state or in AWS under the project's tag. If anything is, `up` stops and says to run `down`.
    This includes the network left by a self-shutdown, whose join key is used up.
 2. Remove any leftover tailnet device that has the server's name and tag. Otherwise the new one would be named

@@ -103,8 +103,8 @@ In **Billing → Budgets**, create a monthly cost budget of $20 which emails you
 
    Git ignores both. For custom destinations on other ports, or to turn the emergency console off, also copy
    `terraform.tfvars.example` to `terraform.tfvars`.
-4. Sign in to 1Password in the shell you run the scripts from. On a machine without the desktop app, that is
-   `op account add` once, then `eval $(op signin)`.
+4. On a machine without the 1Password desktop app, run `op account add` once. The scripts ask you to sign in to 1Password
+   when they need to, so run them in a terminal.
 5. Try it without a show: `./up`, stream to the `test` destination, `./down`.
 
 `terraform.tfstate` appears here too. It is how `down` knows what to destroy, so don't delete it. If it is lost, `down`

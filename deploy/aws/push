@@ -15,6 +15,7 @@ ip=$(server_ip)
 ports=$(terraform output -json tcp_ports | jq -r '.[]')
 # shellcheck disable=SC2086 # one argument for each port
 ./routercfg.py check-ports $ports
+sign_in_to_1password
 
 # The router has kept its old config, so a crash must not start it with these files.
 roll_back() {

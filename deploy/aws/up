@@ -38,6 +38,7 @@ preflight() {
   step "Checking the config, the keys and the accounts"
   need aws curl ffmpeg jq op openssl python3 tailscale terraform
   ./routercfg.py check
+  sign_in_to_1password
   ./routercfg.py bundle >/dev/null
   load_tailscale_credentials
   aws sts get-caller-identity >/dev/null

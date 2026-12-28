@@ -28,6 +28,7 @@ WORLD = {
     "extra_rules": [],
     "apply_fails": False,
     "op_fails": False,
+    "op_signed_in": True,
     "aws_fails": False,
     "home_ip": "8.8.8.8",
     "ready": True,
@@ -121,6 +122,33 @@ class ScriptTest(unittest.TestCase):
         return subprocess.run(
             ["bash", "-c", script], cwd=self.dir, env=self.env(), text=True, capture_output=True
         )
+
+
+class SignIn(ScriptTest):
+    def test_each_script_signs_in_to_1password(self):
+        for script in ("push", "down", "up"):
+            with self.subTest(script=script):
+                if script != "up":
+                    self.finished_server()
+                self.set_world(op_signed_in=False)
+                self.assertEqual(self.run_script(script), 0, self.output)
+                self.assertIn("op signin", self.log())
+                self.assertNotIn("token", self.output)
+
+    def test_does_not_ask_when_signed_in(self):
+        self.finished_server()
+        self.assertEqual(self.run_script("down"), 0, self.output)
+        self.assertNotIn("op signin", self.log())
+
+    def test_a_failed_sign_in_changes_nothing(self):
+        self.finished_server()
+        self.set_world(op_fails=True)
+        for script in ("push", "down"):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_script(script), 1)
+                self.assertIn("could not sign in to 1Password", self.output)
+                self.assertNotIn("terraform destroy", self.log())
+                self.assertEqual(self.world()["installed"], [])
 
 
 class Leftovers(ScriptTest):

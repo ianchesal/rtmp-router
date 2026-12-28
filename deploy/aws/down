@@ -29,6 +29,7 @@ check_not_in_use() {
 }
 
 [[ -n $force ]] || check_not_in_use
+sign_in_to_1password
 load_tailscale_credentials
 terraform init -input=false >/dev/null
 destroy_all

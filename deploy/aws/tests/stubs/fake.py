@@ -154,6 +154,10 @@ def curl():
 def op():
     if world["op_fails"]:
         fail(message="not signed in")
+    if ARGS[0] == "signin":
+        return 'export OP_SESSION_fake="token"'
+    if not world["op_signed_in"] and os.environ.get("OP_SESSION_fake") != "token":
+        fail(message="not signed in")
     return "" if ARGS[0] == "whoami" else f"SECRET-{ARGS[-1]}"
 
 

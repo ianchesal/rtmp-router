@@ -25,6 +25,17 @@ need() {
   ((${#missing[@]} == 0)) || die "not installed: ${missing[*]}"
 }
 
+# A sign-in lasts for 30 minutes without use, so it has often expired by the end of
+# a show. `op` asks for the password itself, and prints a session token, which stays
+# in this script's environment.
+sign_in_to_1password() {
+  local session
+  op whoami >/dev/null 2>&1 && return
+  echo "Signing in to 1Password"
+  session=$(op signin) || die "could not sign in to 1Password"
+  eval "$session"
+}
+
 load_tailscale_credentials() {
   TAILSCALE_OAUTH_CLIENT_ID=$(./routercfg.py read-secret TAILSCALE_OAUTH_CLIENT_ID)
   TAILSCALE_OAUTH_CLIENT_SECRET=$(./routercfg.py read-secret TAILSCALE_OAUTH_CLIENT_SECRET)
