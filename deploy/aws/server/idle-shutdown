@@ -1,0 +1,30 @@
+#!/bin/bash
+# Powers off a server which has been forgotten. AWS then terminates it. Run by
+# rtmp-router-idle.timer every 10 minutes.
+set -euo pipefail
+
+root=${RTMP_ROUTER_ROOT:-}
+count_file=$root/run/rtmp-router-idle-count
+# shellcheck source=/dev/null
+source "$root/etc/rtmp-router.env"
+
+launched=$(<"$root/var/lib/rtmp-router/launched-at")
+if (($(date +%s) < launched + SHUTDOWN_AFTER_HOURS * 3600)); then
+  exit 0
+fi
+
+# A router which doesn't answer isn't streaming either.
+status=$(curl -sf --max-time 5 http://127.0.0.1:8088/api/status || true)
+state=$(jq -r '.ingest.state' <<<"$status" 2>/dev/null || true)
+if [[ $state == live || $state == grace ]]; then
+  rm -f "$count_file"
+  exit 0
+fi
+
+count=$(($(cat "$count_file" 2>/dev/null || echo 0) + 1))
+echo "$count" >"$count_file"
+echo "idle check $count of 3"
+if ((count >= 3)); then
+  echo "shutting down for good"
+  systemctl poweroff
+fi

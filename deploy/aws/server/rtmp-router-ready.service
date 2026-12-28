@@ -1,0 +1,11 @@
+[Unit]
+Description=Mark the server as ready for the router
+After=docker.service tailscaled.service nftables.service
+ConditionPathExists=/var/lib/rtmp-router/setup-done
+
+[Service]
+Type=oneshot
+ExecStart=/opt/rtmp-router/bin/ready-check
+
+[Install]
+WantedBy=multi-user.target

@@ -150,3 +150,28 @@ run "rejects_port_80" {
 
   expect_failures = [var.extra_tcp_ports]
 }
+
+run "server_setup" {
+  command = apply
+
+  assert {
+    condition     = startswith(local.user_data, "#cloud-config\n") && can(yamldecode(local.user_data).write_files)
+    error_message = "cloud-init must be valid, and write the server's files."
+  }
+
+  # AWS allows 16 KB before base64, which is about 21,800 characters after it.
+  assert {
+    condition     = length(base64gzip(local.user_data)) < 21000
+    error_message = "cloud-init is too big for AWS."
+  }
+
+  assert {
+    condition     = strcontains(local.nftables, "ip saddr 203.0.113.10 udp dport 41641 accept") && strcontains(local.nftables, "policy drop")
+    error_message = "The host firewall must drop everything but Tailscale from home."
+  }
+
+  assert {
+    condition     = !strcontains(local.nftables, "flush ruleset")
+    error_message = "Flushing the ruleset would erase Docker's and Tailscale's rules."
+  }
+}

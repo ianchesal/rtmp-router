@@ -1,0 +1,25 @@
+# Runs on the AWS server, not at home: see README.md.
+services:
+  rtmp-router:
+    image: ghcr.io/ianchesal/rtmp-router:1.0.0@sha256:0ce3f34f6d920d0975fa32a59383284c7a65c7eefe17c42ce6fae22d299f6ad7
+    # Local only. Tailscale forwards both ports from the tailnet.
+    ports:
+      - "127.0.0.1:1935:1935"
+      - "127.0.0.1:8088:8080"
+    volumes:
+      - ./config:/etc/rtmp-router:ro
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "/rtmp-router", "healthcheck"]
+      interval: 10s

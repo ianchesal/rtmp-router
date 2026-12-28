@@ -1,0 +1,9 @@
+[Unit]
+Description=Check whether the router has been forgotten
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

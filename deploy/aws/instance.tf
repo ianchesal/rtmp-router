@@ -23,7 +23,24 @@ locals {
   # Created by hand, see README.md. It can only run the emergency console.
   instance_profile = var.emergency_console ? "rtmp-router-console" : null
 
-  user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {})
+  nftables = templatefile("${path.module}/server/nftables.conf.tftpl", { home_ip = var.home_ip })
+
+  server_files = merge(
+    { for name in ["setup", "ready-check", "idle-shutdown", "install-files"] :
+      "/opt/rtmp-router/bin/${name}" => { mode = "0755", content = file("${path.module}/server/${name}") }
+    },
+    { for name in ["rtmp-router-ready.service", "rtmp-router-idle.service", "rtmp-router-idle.timer"] :
+      "/etc/systemd/system/${name}" => { mode = "0644", content = file("${path.module}/server/${name}") }
+    },
+    {
+      "/opt/rtmp-router/compose.yaml" = { mode = "0644", content = file("${path.module}/compose.yaml") }
+      "/etc/nftables.conf"            = { mode = "0644", content = local.nftables }
+      "/etc/rtmp-router.env"          = { mode = "0644", content = "SHUTDOWN_AFTER_HOURS=${var.shutdown_after_hours}\n" }
+      "/root/tailscale-key"           = { mode = "0600", content = tailscale_tailnet_key.join.key }
+    },
+  )
+
+  user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", { files = local.server_files })
 }
 
 # No SSH key pair: logins are by Tailscale SSH, or the emergency console.

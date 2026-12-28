@@ -1,0 +1,6 @@
+[Unit]
+Description=Shut down for good if the router has been forgotten
+
+[Service]
+Type=oneshot
+ExecStart=/opt/rtmp-router/bin/idle-shutdown

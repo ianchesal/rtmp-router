@@ -1,0 +1,18 @@
+#!/usr/sbin/nft -f
+# A second lock behind the AWS security group. Only this table is replaced, as
+# Docker and Tailscale keep rules of their own.
+
+table inet rtmp_router
+delete table inet rtmp_router
+
+table inet rtmp_router {
+  chain input {
+    type filter hook input priority filter - 10; policy drop;
+
+    ct state established,related accept
+    iif lo accept
+    iifname "tailscale0" accept
+    udp sport 67 udp dport 68 accept comment "DHCP"
+    ip saddr ${home_ip} udp dport 41641 accept comment "Tailscale from home"
+  }
+}

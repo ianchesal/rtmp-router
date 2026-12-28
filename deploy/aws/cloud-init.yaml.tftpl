@@ -1,1 +1,17 @@
 #cloud-config
+# Only writes files and runs server/setup, which stops at its first error.
+write_files:
+%{ for path, file in files ~}
+  - path: ${path}
+    permissions: "${file.mode}"
+    encoding: b64
+    content: ${base64encode(file.content)}
+%{ endfor ~}
+
+runcmd:
+  - [/opt/rtmp-router/bin/setup]
+
+# Loads a new kernel, and shows that everything starts at boot.
+power_state:
+  mode: reboot
+  condition: test -f /var/lib/rtmp-router/setup-done
