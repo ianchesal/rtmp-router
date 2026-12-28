@@ -1,0 +1,43 @@
+#!/bin/bash
+# Sends config.toml and the stream keys to the running server, and reloads the
+# router. Destinations which didn't change keep streaming.
+source "$(dirname "$0")/lib.sh"
+
+(($# == 0)) || die "usage: push"
+need aws curl jq op python3 tailscale terraform
+
+instance=$(instances_in running)
+[[ -n $instance && -f .up-complete && $(<.up-complete) == "$instance" ]] ||
+  die "there is no server which up has finished"
+ip=$(server_ip)
+
+./routercfg.py check
+ports=$(terraform output -json tcp_ports | jq -r '.[]')
+# shellcheck disable=SC2086 # one argument for each port
+./routercfg.py check-ports $ports
+sign_in_to_1password
+
+# The router has kept its old config, so a crash must not start it with these files.
+roll_back() {
+  on_server sudo "$INSTALL_FILES" --rollback ||
+    echo "warning: could not make sure that the server has the old files. Run ./push again" >&2
+  die "$1"
+}
+
+# When the connection breaks off, they may have arrived all the same.
+send_files ./routercfg.py bundle || roll_back "the files were not sent"
+
+reply=$(curl -s --max-time 60 -w '\n%{http_code}' -X POST "http://$ip:8088/api/reload") ||
+  roll_back "no answer to the reload. Check the status page"
+code=${reply##*$'\n'}
+body=${reply%$'\n'*}
+[[ $code == 200 ]] ||
+  roll_back "the router rejected the config: $(jq -r '.error // .' <<<"$body" 2>/dev/null || echo "$code")"
+
+on_server sudo "$INSTALL_FILES" --accept || echo "warning: run ./push again" >&2
+jq -r 'to_entries[] | select(.value != []) | "\(.key): \(.value | join(", "))"' <<<"$body"
+restart=$(jq -r '.restart_required | join(", ")' <<<"$body")
+if [[ -n $restart ]]; then
+  echo "Changes to $restart need a restart, which interrupts every channel and leaves them disabled:"
+  echo "  tailscale ssh ubuntu@rtmp-router sudo docker compose -f $COMPOSE restart"
+fi

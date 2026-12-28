@@ -1,0 +1,14 @@
+# Copy to keys, which git ignores. Each line says where in 1Password a secret is.
+# Never put a key itself in this file.
+
+# The Tailscale OAuth client. Used by the scripts, and never sent to the server.
+TAILSCALE_OAUTH_CLIENT_ID=op://VAULT/ITEM/FIELD
+TAILSCALE_OAUTH_CLIENT_SECRET=op://VAULT/ITEM/FIELD
+
+# The stream key OBS uses.
+ingest.key=op://VAULT/ITEM/FIELD
+
+# One line per key_file in config.toml.
+soop.key=op://VAULT/ITEM/FIELD
+twitch.key=op://VAULT/ITEM/FIELD
+youtube.key=op://VAULT/ITEM/FIELD

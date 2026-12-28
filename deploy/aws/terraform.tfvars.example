@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars to change any of these.
+
+# Outbound TCP ports for custom destinations, besides 443 and 1935.
+# extra_tcp_ports = [1936]
+
+# A shell from the AWS web console, for when Tailscale is down.
+# emergency_console = false
+
+# Hours after launch from which an idle server shuts itself down for good.
+# shutdown_after_hours = 12

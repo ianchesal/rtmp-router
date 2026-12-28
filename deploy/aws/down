@@ -1,0 +1,43 @@
+#!/bin/bash
+# Destroys the AWS server and everything which came with it.
+#
+#   ./down           refuses while a stream is live
+#   ./down --force   doesn't ask
+source "$(dirname "$0")/lib.sh"
+
+force=
+case "$*" in
+  "") ;;
+  --force) force=1 ;;
+  *) die "usage: down [--force]" ;;
+esac
+
+need aws curl jq op python3 tailscale terraform
+
+# Only a server that up finished, and which is still running, can be in use.
+check_not_in_use() {
+  local instance state status
+  instance=$(instances_in pending,running)
+  if [[ -z $instance || ! -f .up-complete || $(<.up-complete) != "$instance" ]]; then
+    return
+  fi
+  status=$(router_status) ||
+    die "the router doesn't answer, so it may be live. Use --force to destroy it anyway"
+  state=$(jq -r .ingest.state <<<"$status")
+  [[ $state == idle ]] ||
+    die "the ingest is $state. Stop OBS first, or use --force"
+}
+
+[[ -n $force ]] || check_not_in_use
+sign_in_to_1password
+load_tailscale_credentials
+terraform init -input=false >/dev/null
+destroy_all
+
+left=$(leftovers)
+if [[ -n $left ]]; then
+  echo "These are still there, and may cost money. Delete them in the AWS console:" >&2
+  echo "$left" >&2
+  exit 1
+fi
+echo "Everything is gone."

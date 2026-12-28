@@ -23,3 +23,17 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 10
+
+  - package-ecosystem: "docker-compose"
+    directory: "/deploy/aws"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: "terraform"
+    directory: "/deploy/aws"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10

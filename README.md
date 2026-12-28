@@ -84,6 +84,11 @@ Git ignores both files. In step 4, start it with `docker compose up -d --build`.
 
 All [releases](https://github.com/ianchesal/rtmp-router/releases) are for x86-64 (linux/amd64) only.
 
+### Running on AWS
+
+To keep the outbound streams off your home connection, [`deploy/aws`](deploy/aws/README.md) puts the router on an AWS
+server for the length of a show. OBS reaches it over a private Tailscale network.
+
 ## OBS setup
 
 | Setting | Value |
@@ -272,8 +277,10 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
   switch destinations and reload the config.
 - A POST whose `Origin` names another host is rejected, so an ordinary web page open in a LAN browser cannot
   change the router. This is **not** protection against DNS rebinding.
-- **Do not expose the API beyond the LAN**: no port forward, public reverse proxy or tunnel.
-- RTMP ingest is unencrypted, so keep it on the LAN too. The ingest key crosses the network in the clear.
+- **Do not expose the API beyond your LAN or a private network** such as Tailscale: no port forward, public reverse
+  proxy or public tunnel.
+- RTMP ingest is unencrypted, so the same goes for it. The ingest key crosses a LAN in the clear; a private network such
+  as Tailscale encrypts it.
 - `.env` and the files in `config/` hold your stream keys. Git ignores both; keep it that way.
 - An `rtmp://` destination gets its key unencrypted over the internet. Use `rtmps://` where the service has it.
 
@@ -309,6 +316,9 @@ tagged `X.Y.Z`, `X.Y` and `latest`, and creates a GitHub Release with generated 
    Update the version in the README quick start: the download URL, the image tag and the tag table.
 2. Merge that to `main` as `chore: bump version to X.Y.Z`.
 3. Tag the merged commit: `git switch main && git pull && git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+4. Update the image in `deploy/aws/compose.yaml`, tag and digest. Dependabot also proposes this. The digest is the first
+   one that `docker buildx imagetools inspect ghcr.io/ianchesal/rtmp-router:X.Y.Z` prints.
 
 Published releases are immutable, so fix a bad one by releasing a new version.
 

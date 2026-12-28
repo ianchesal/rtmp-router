@@ -1,0 +1,22 @@
+#!/bin/bash
+# Marks this boot as ready, once all that the router needs is up. `up` waits for it.
+set -euo pipefail
+
+root=${RTMP_ROUTER_ROOT:-}
+
+ready() {
+  docker info &>/dev/null &&
+    [[ $(tailscale status --json | jq -r .BackendState) == Running ]] &&
+    [[ $(nft list chain inet rtmp_router input) == *'policy drop'* ]]
+}
+
+for _ in {1..60}; do
+  if ready; then
+    touch "$root/run/rtmp-router-ready"
+    echo "ready"
+    exit 0
+  fi
+  sleep 2
+done
+echo "not ready after 2 minutes" >&2
+exit 1

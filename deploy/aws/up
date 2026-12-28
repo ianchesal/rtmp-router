@@ -1,0 +1,227 @@
+#!/bin/bash
+# Creates the AWS server, tests it, and puts the router on it, ready for OBS.
+#
+#   ./up
+#
+# Nothing goes live: every real destination starts disabled. Environment:
+#   HOME_IP         the only address let in, if not the one this machine has
+#   READY_TIMEOUT   seconds to wait for the server to set itself up
+source "$(dirname "$0")/lib.sh"
+
+# `up`'s own view of whether there is a server to pay for.
+billing=
+background=()
+
+on_exit() {
+  local code=$?
+  kill "${background[@]}" 2>/dev/null || true
+  if ((code != 0)) && [[ -n $billing ]]; then
+    cat >&2 <<'END'
+
+************************************************************
+  up did not finish. The server is left as it is, so that
+  you can look at it, and it still costs money.
+  When you are done, run:  ./down
+************************************************************
+END
+  fi
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
+
+step() {
+  echo "==> $*"
+}
+
+preflight() {
+  local left ports
+  step "Checking the config, the keys and the accounts"
+  need aws curl ffmpeg jq op openssl python3 tailscale terraform
+  ./routercfg.py check
+  sign_in_to_1password
+  ./routercfg.py bundle >/dev/null
+  load_tailscale_credentials
+  aws sts get-caller-identity >/dev/null
+  tailscale status >/dev/null
+
+  home_ip=${HOME_IP:-$(curl -4 -sf --max-time 20 https://checkip.amazonaws.com)}
+  ./routercfg.py check-ip "$home_ip"
+  echo "Only this address will be let in: $home_ip"
+
+  terraform init -input=false >/dev/null
+  # Its address plays no part, but is required.
+  ports=$(terraform console -var "home_ip=$home_ip" <<<'jsonencode(local.tcp_ports)' |
+    jq -r 'fromjson | .[]')
+  # shellcheck disable=SC2086 # one argument for each port
+  ./routercfg.py check-ports $ports
+  left=$(leftovers)
+  [[ -z $left ]] || die "an earlier server left these behind. Run ./down first:"$'\n'"$left"
+}
+
+create_server() {
+  step "Creating the server"
+  ./tailnet.py remove-devices
+  created_at=$(date +%s)
+  billing=1
+  terraform apply -auto-approve -input=false -var "home_ip=$home_ip"
+  instance=$(terraform output -raw instance_id)
+  public_ip=$(terraform output -raw public_ip)
+}
+
+wait_until_ready() {
+  local deadline=$((SECONDS + ${READY_TIMEOUT:-600}))
+  step "Waiting for it to set itself up and reboot, which takes a few minutes"
+  # A connection which the reboot cuts off could otherwise hang for long.
+  until timeout --foreground 20 tailscale ssh ubuntu@rtmp-router test -f /run/rtmp-router-ready &>/dev/null; do
+    ((SECONDS < deadline)) || die "the server did not get ready in time.
+Open a shell on $instance with Session Manager in the AWS console, and read
+/var/log/cloud-init-output.log"
+    sleep 5
+  done
+  ip=$(server_ip)
+}
+
+restart_router() {
+  on_server sudo docker compose -f "$COMPOSE" up -d --force-recreate --wait
+}
+
+# With a throwaway key and nowhere to send the stream.
+test_stream() {
+  local code ffmpeg key status
+  step "Testing with a 30-second stream"
+  key=$(openssl rand -hex 16)
+  TEST_INGEST_KEY=$key send_files ./routercfg.py test-bundle
+  restart_router
+
+  ffmpeg -nostdin -loglevel error -re \
+    -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=sample_rate=48000 -t 30 \
+    -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 60 \
+    -b:v 8M -minrate 8M -maxrate 8M -bufsize 8M -x264-params nal-hrd=cbr:force-cfr=1 \
+    -c:a aac -b:a 160k -f flv "rtmp://$ip:1935/live/$key" &
+  ffmpeg=$!
+  background+=("$ffmpeg")
+  sleep 18
+  status=$(router_status) || die "the router does not answer"
+  jq -r '.destinations[0] | "\(.state), \(.video_kbps) kbps, \(.dropped_frames) frames dropped"' \
+    <<<"$status"
+  jq -e '.destinations[0] | .state == "publishing" and .dropped_frames == 0
+    and .video_kbps >= 7000 and .video_kbps <= 9000' <<<"$status" >/dev/null ||
+    die "the test stream should be publishing at 7000 to 9000 kbps, with no frames dropped"
+  wait "$ffmpeg" || die "the test stream broke off"
+
+  # The router refuses a POST whose Origin isn't its own Host, as a browser would send it.
+  code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X POST \
+    -H "Origin: http://$ip:8088" "http://$ip:8088/api/destinations/test/enable")
+  [[ $code == 204 ]] || die "Enable on the status page would not work (HTTP $code)"
+}
+
+check_inbound_rules() {
+  local found groups rules
+  found=$(aws ec2 describe-instances --output json --filters \
+    "Name=instance-id,Values=$instance" Name=instance-state-name,Values=running)
+  groups=$(jq -er '[.Reservations[].Instances[].SecurityGroups[].GroupId] | select(. != []) | join(",")' \
+    <<<"$found")
+  rules=$(aws ec2 describe-security-group-rules --output json \
+    --filters "Name=group-id,Values=$groups")
+  jq -e --arg home "$home_ip/32" '
+    [.SecurityGroupRules[] | select(.IsEgress | not) | {IpProtocol, FromPort, ToPort, CidrIpv4}]
+    == [{IpProtocol: "udp", FromPort: 41641, ToPort: 41641, CidrIpv4: $home}]' \
+    <<<"$rules" >/dev/null || die "the inbound rules are not just Tailscale from $home_ip"
+}
+
+check_host_firewall() {
+  local chain
+  chain=$(on_server sudo nft list chain inet rtmp_router input)
+  [[ $chain == *"policy drop"* ]] || die "the server's own firewall is not on"
+}
+
+check_cannot_reach_home() {
+  local listener own_ip port result
+  own_ip=$(tailscale ip -4)
+  exec 3< <(exec ./netcheck.py listen "$own_ip")
+  listener=$!
+  # shellcheck disable=SC2064 # the value it has now
+  trap "kill $listener 2>/dev/null || true" EXIT
+  read -r -t 20 port <&3 || die "could not listen on $own_ip"
+  # shellcheck disable=SC2016 # for the server's shell
+  result=$(on_server bash -c \
+    'if timeout 5 bash -c "exec 3<>/dev/tcp/$0/$1" 2>/dev/null; then echo connected; else echo blocked; fi' \
+    "$own_ip" "$port")
+  # A check which didn't run says neither.
+  [[ $result == blocked ]] || die "the server can reach this machine. Check the tailnet policy"
+}
+
+check_lockdown() {
+  check_inbound_rules
+  ./netcheck.py silent "$public_ip" 22 80 443 1935 8080 8088 ||
+    die "the public address answers"
+  check_host_firewall
+  check_cannot_reach_home
+}
+
+# Anything but a clean pass destroys the server, so errors inside must count:
+# bash ignores them in a function called with || or if, but not in this subshell.
+test_lockdown() {
+  local code
+  step "Testing that nothing gets in, or out to this machine"
+  set +e
+  (
+    set -e
+    check_lockdown
+  )
+  code=$?
+  set -e
+  if ((code != 0)); then
+    echo "The server is not locked down, so it is being destroyed." >&2
+    destroy_all
+    billing=
+    exit 1
+  fi
+}
+
+test_path() {
+  step "Testing the path to the server"
+  tailscale ping --until-direct --c 10 rtmp-router >/dev/null ||
+    echo "WARNING: Tailscale is using a relay, which may be too slow for video. See README.md." >&2
+}
+
+install_for_real() {
+  local status
+  step "Installing the real config and keys"
+  send_files ./routercfg.py bundle
+  restart_router
+  status=$(router_status) || status=
+  if ! jq -e '.destinations | length > 0 and all(.preset == "null" or .state == "disabled")' \
+    <<<"$status" >/dev/null; then
+    on_server sudo docker compose -f "$COMPOSE" stop
+    die "a real destination is not disabled, so the router was stopped"
+  fi
+  on_server sudo "$INSTALL_FILES" --accept
+}
+
+report() {
+  local hours
+  hours=$(terraform output -raw shutdown_after_hours)
+  echo "$instance" >.up-complete
+  billing=
+  cat <<END
+
+Ready. Nothing is live yet.
+
+  OBS server:   rtmp://rtmp-router:1935/live
+  Status page:  http://rtmp-router:8088/
+
+Start OBS, check the picture, then click Enable on the status page.
+Run ./down after the show. If idle, the server shuts itself down after $(date -d "@$((created_at + hours * 3600))" '+%a %H:%M').
+END
+}
+
+(($# == 0)) || die "usage: up"
+preflight
+create_server
+wait_until_ready
+test_stream
+test_lockdown
+test_path
+install_for_real
+report

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Replaces the router's config folder with the files in a JSON object on stdin.
+
+    install-files             {"config.toml": "...", "soop.key": "..."}
+    install-files --accept    keeps them: the router has been seen to accept them
+    install-files --rollback  goes back to the last accepted files, if there are newer ones
+
+Prints file names, never contents: they include stream keys.
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+ROUTER_UID = 65532  # `nonroot` in the image
+
+BASE = Path(os.environ.get("RTMP_ROUTER_ROOT") or "/") / "opt/rtmp-router"
+CONFIG = BASE / "config"
+PREVIOUS = BASE / "config.previous"
+
+
+def read(folder):
+    return {p.name: p.read_text() for p in folder.iterdir()} if folder.is_dir() else {}
+
+
+def write(folder, files):
+    """The folder stays the same one, as the container has it mounted."""
+    folder.mkdir(mode=0o700, exist_ok=True)
+    for name, content in files.items():
+        temporary = folder / f".{name}.new"
+        temporary.unlink(missing_ok=True)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+        with os.fdopen(fd, "w") as file:
+            file.write(content)
+        if os.geteuid() == 0:
+            os.chown(temporary, ROUTER_UID, ROUTER_UID)
+        temporary.rename(folder / name)
+    for path in folder.iterdir():
+        if path.name not in files:
+            path.unlink()
+
+
+def save_previous():
+    """All or nothing, as an incomplete set must not pass for an accepted one."""
+    files = read(CONFIG)
+    if files:
+        temporary = PREVIOUS.with_suffix(".new")
+        write(temporary, files)
+        temporary.rename(PREVIOUS)
+
+
+def parse(text):
+    try:
+        files = json.loads(text)
+    except ValueError:
+        sys.exit("error: the input is not JSON")
+    if not isinstance(files, dict) or not files:
+        sys.exit("error: the input must be a JSON object with at least one file")
+    for name, content in files.items():
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", name):
+            sys.exit(f"error: bad file name {name!r}")
+        if not isinstance(content, str):
+            sys.exit(f"error: {name} is not text")
+    return files
+
+
+def main():
+    if sys.argv[1:] == ["--rollback"]:
+        files = read(PREVIOUS)
+        if not files:
+            sys.exit("error: there is nothing to go back to")
+        write(CONFIG, files)
+        shutil.rmtree(PREVIOUS)
+    elif sys.argv[1:] == ["--accept"]:
+        shutil.rmtree(PREVIOUS, ignore_errors=True)
+        return
+    elif sys.argv[1:]:
+        sys.exit("usage: install-files [--accept | --rollback]")
+    else:
+        files = parse(sys.stdin.read())
+        # If it exists, what is installed now was never accepted.
+        if not PREVIOUS.exists():
+            save_previous()
+        write(CONFIG, files)
+    print("installed:", ", ".join(sorted(files)))
+
+
+if __name__ == "__main__":
+    main()

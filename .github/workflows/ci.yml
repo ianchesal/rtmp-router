@@ -31,6 +31,18 @@ jobs:
             # Any other failure of cargo tree must not pass as "absent".
             grep -q 'did not match any packages' <<<"$out" || { echo "$out"; exit 1; }
           done
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+      - name: AWS deployment
+        working-directory: deploy/aws
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false
+          terraform validate
+          terraform test
+          python3 -m unittest discover -s tests
+          shellcheck up down push lib.sh server/setup server/ready-check server/idle-shutdown
 
   test:
     name: test

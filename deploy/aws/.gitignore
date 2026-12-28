@@ -1,0 +1,7 @@
+.terraform/
+terraform.tfstate*
+terraform.tfvars
+/config.toml
+/keys
+.up-complete
+__pycache__/

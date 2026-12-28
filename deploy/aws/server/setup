@@ -1,0 +1,50 @@
+#!/bin/bash
+# Sets the server up, once, from cloud-init. It stops at the first error. The
+# order matters: whatever fails, the server is already closed, and shuts itself
+# down when forgotten.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+key_file=/root/tailscale-key
+state=/var/lib/rtmp-router
+
+mkdir -p "$state"
+date +%s >"$state/launched-at"
+systemctl daemon-reload
+systemctl enable --now rtmp-router-idle.timer
+
+systemctl enable --now nftables.service
+systemctl mask --now ssh.service ssh.socket
+
+# Nothing may update or restart itself during a show.
+systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service
+snap refresh --hold
+
+# Outbound port 80 is closed.
+sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
+
+tailscale_repo=https://pkgs.tailscale.com/stable/ubuntu
+curl -fsS --retry 5 "$tailscale_repo/noble.noarmor.gpg" \
+  -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+curl -fsS --retry 5 "$tailscale_repo/noble.tailscale-keyring.list" \
+  -o /etc/apt/sources.list.d/tailscale.list
+
+apt=(apt-get -y -o DPkg::Lock::Timeout=300 -o Acquire::Retries=5)
+"${apt[@]}" update
+"${apt[@]}" full-upgrade
+"${apt[@]}" install docker.io docker-compose-v2 tailscale
+
+mkdir -p /opt/rtmp-router/config
+chmod 0700 /opt/rtmp-router/config
+chown 65532:65532 /opt/rtmp-router/config
+docker compose -f /opt/rtmp-router/compose.yaml pull --quiet
+
+tailscale up --auth-key="file:$key_file" --hostname=rtmp-router --ssh \
+  --accept-dns=false --accept-routes=false
+rm "$key_file"
+tailscale serve --bg --tcp=1935 tcp://127.0.0.1:1935
+tailscale serve --bg --tcp=8088 tcp://127.0.0.1:8088
+
+# Not started now: only the boot after this one may be marked as ready.
+systemctl enable rtmp-router-ready.service
+touch "$state/setup-done"

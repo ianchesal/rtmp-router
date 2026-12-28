@@ -1,19 +1,21 @@
 # AGENTS.md
 
 rtmp-router copies one OBS stream (RTMP in) to several upstream services (RTMP/RTMPS out) **without transcoding**.
-It runs locally in Docker on `tranquility`.
+It runs in Docker: locally on `tranquility`, or for the length of a show on an AWS server (`deploy/aws`).
 
 ## Sources of truth
 
 - **Behavior:** `docs/superpowers/specs/2026-12-26-rtmp-router-design.md`. Read the section you're touching before
   changing behavior, and update the spec in the same change when behavior moves. The spec has to stay true.
 - **Running and config:** `README.md`.
+- **AWS deployment:** `docs/superpowers/specs/2026-12-27-aws-deployment-design.md` and `deploy/aws/README.md`.
 - **The original build plan:** `docs/superpowers/plans/2026-12-26-rtmp-router.md`. It's history; the spec wins
   where they differ.
 
 ## Done means
 
 `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` is green, and the spec matches the code.
+For changes in `deploy/aws`, so are the commands under "Development" in its README.
 
 ## Crate boundaries
 
@@ -59,6 +61,14 @@ It runs locally in Docker on `tranquility`.
   `startup_burst()` again. An output joining without a keyframe in the burst starts in skip mode.
 - Output tasks are supervised. A panic restarts the task with backoff, which relies on `panic = "unwind"` in the
   release profile.
+
+## AWS deployment
+
+- The security group has one inbound rule, Tailscale's UDP port from the home address. The tests fail on any other.
+- Stream keys go from 1Password to the server through pipes. Keep them out of Terraform, cloud-init, argument lists,
+  output and files on the control machine.
+- Never run `terraform apply`, `up` or `down` without being asked: they act on a real AWS account and cost money. The tests
+  replace every outside command with `tests/stubs/fake.py`.
 
 ## Dependencies and toolchain
 
