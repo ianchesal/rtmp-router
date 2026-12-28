@@ -48,7 +48,8 @@ A shell on the server: `tailscale ssh ubuntu@rtmp-router`. The router's log:
 1. Create an account, and install Tailscale on the OBS machine and the control machine. Sign in on both.
 2. In the admin console, under **Access controls**, replace the policy with [`tailnet-policy.hujson`](tailnet-policy.hujson),
    with your own login in place of `you@example.com`. **Don't skip this**: the default policy lets the server reach your
-   devices, and `up` would refuse to go on.
+   devices, and `up` would refuse to go on. With this one, your devices can still reach each other and the server, but the
+   server can't reach them.
 3. Under **Settings → OAuth clients** (or **Trust credentials**), create a client with write access to **Devices → Core**
    and **Keys → Auth keys**, both with the tag `tag:rtmp-router`. Save its ID and secret in 1Password.
 
