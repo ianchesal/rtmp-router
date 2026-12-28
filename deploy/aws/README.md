@@ -46,12 +46,25 @@ A shell on the server: `tailscale ssh ubuntu@rtmp-router`. The router's log:
 ### 1. Tailscale
 
 1. Create an account, and install Tailscale on the OBS machine and the control machine. Sign in on both.
-2. In the admin console, under **Access controls**, replace the policy with [`tailnet-policy.hujson`](tailnet-policy.hujson),
-   with your own login in place of `you@example.com`. **Don't skip this**: the default policy lets the server reach your
-   devices, and `up` would refuse to go on. This one is the default, except that the server
-   can't reach your devices, and that the scripts can log in to it.
-3. Under **Settings → OAuth clients** (or **Trust credentials**), create a client with write access to **Devices → Core**
-   and **Keys → Auth keys**, both with the tag `tag:rtmp-router`. Save its ID and secret in 1Password.
+2. Replace the tailnet policy. **Don't skip this**: the default one lets the server reach your devices, and `up` would
+   refuse to go on. The new one is the default, except that the server can't reach your devices, and that the scripts can
+   log in to it.
+   1. In the [admin console](https://console.tailscale.com/admin/acls), open **Access controls** and switch from the
+      visual editor to the JSON editor.
+   2. Replace everything there with [`tailnet-policy.hujson`](tailnet-policy.hujson).
+   3. Replace every `you@example.com` with your Tailscale login, and save.
+3. Create the credential which the scripts use to add the server to your tailnet, and to remove it again. The policy has
+   to be saved first, as it defines the tag used here.
+   1. Open **Settings → [Trust credentials](https://console.tailscale.com/admin/settings/trust-credentials)** and press
+      **+ Credential**.
+   2. On the **Settings** screen, choose **OAuth**, enter a description such as `rtmp-router`, and press **Continue**.
+   3. On the **Scopes** screen, select **Write** for just these two, and add the tag `tag:rtmp-router` wherever it asks
+      for tags:
+      - **Devices → Core** (`devices:core`)
+      - **Keys → Auth Keys** (`auth_keys`)
+   4. Press **Generate credential**.
+   5. Save the client ID and the client secret in 1Password **before you close the page**, as the secret can't be copied
+      again later. "The control machine" below tells the scripts where they are, in `keys`.
 
 ### 2. AWS
 
