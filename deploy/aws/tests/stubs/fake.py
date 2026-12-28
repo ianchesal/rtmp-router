@@ -56,7 +56,7 @@ def terraform():
     if ARGS[:2] == ["state", "list"]:
         return "\n".join(world["state"])
     if ARGS[0] == "output":
-        return {"instance_id": "i-new", "public_ip": "198.51.100.7"}[ARGS[-1]]
+        return {"instance_id": "i-new", "public_ip": "198.51.100.7", "shutdown_after_hours": "12"}[ARGS[-1]]
     if ARGS[0] == "apply":
         home = re.search(r"home_ip=(\S+)", TEXT)[1]
         state.write_text("{}")
@@ -109,8 +109,6 @@ def tailscale():
         return world["nft"]
     elif "/dev/tcp/" in remote:
         return world["reach_home"]
-    elif "date" in remote:
-        return "Sat 09:00"
     else:
         fail(message=f"unexpected on the server: {remote}")
     save()
@@ -121,7 +119,7 @@ def curl():
     url = next(a for a in ARGS if a.startswith("http"))
     code = "\n%{http_code}" in TEXT or r"\n%{http_code}" in TEXT
     if "checkip" in url:
-        return "198.51.99.1" if world["home_ip"] is None else world["home_ip"]
+        return world["home_ip"]
     if world["ingest"] is None:
         fail(7)
     if url.endswith("/api/status"):
@@ -155,6 +153,7 @@ def sleep():
         if STREAMING.exists():
             break
         time.sleep(0.05)
+    time.sleep(0.01)
     return ""
 
 

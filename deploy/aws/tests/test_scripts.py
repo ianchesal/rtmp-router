@@ -3,8 +3,10 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -233,6 +235,187 @@ class Push(ScriptTest):
         self.assertEqual(self.run_script("push"), 0, self.output)
         self.assertRegex(self.output, "(?i)restart.*ingest|ingest.*restart")
         self.assertNotIn("compose", self.log().replace("tailscale ssh", ""))
+
+
+class Up(ScriptTest):
+    WARNING = "still costs money"
+
+    def up(self, **env):
+        return self.run_script("up", **({"READY_TIMEOUT": "1"} | env))
+
+    def assert_fails_before_apply(self):
+        self.assertEqual(self.up(), 1)
+        self.assertNotIn("terraform apply", self.log())
+        self.assertNotIn(self.WARNING, self.output)
+
+    def assert_left_for_inspection(self, code):
+        self.assertEqual(code, 1, self.output)
+        self.assertFalse(self.destroyed())
+        self.assertIn(self.WARNING, self.output)
+        self.assertIn("./down", self.output)
+        self.assertFalse((self.dir / ".up-complete").exists())
+
+    def assert_destroyed(self):
+        self.assertEqual(self.up(), 1, self.output)
+        self.assertTrue(self.destroyed(), self.output)
+        self.assertNotIn(self.WARNING, self.output)
+        self.assert_no_real_keys_sent()
+
+    def assert_no_real_keys_sent(self):
+        for files in self.world()["installed"]:
+            self.assertEqual(set(files), {"config.toml", "ingest.key"})
+            self.assertNotIn("SECRET", files["ingest.key"])
+
+
+class UpSucceeds(Up):
+    def test_the_whole_run(self):
+        self.assertEqual(self.up(), 0, self.output)
+        self.assertEqual((self.dir / ".up-complete").read_text(), "i-new\n")
+        self.assertIn("rtmp://rtmp-router:1935/live", self.output)
+        self.assertIn("http://rtmp-router:8088/", self.output)
+        self.assertRegex(self.output, r"shuts itself down after .*\d\d:\d\d")
+        self.assertIn("8.8.8.8", self.output)
+        self.assertNotIn(self.WARNING, self.output)
+
+        test, real = self.world()["installed"]
+        self.assertNotIn("soop.key", test)
+        self.assertEqual(real["soop.key"], "SECRET-op://VAULT/ITEM/FIELD")
+        log = self.log()
+        self.assertLess(log.index("tailnet.py remove-devices"), log.index("terraform apply"))
+        self.assertLess(log.index("install-files"), log.index("ffmpeg"))
+        self.assertLess(log.index("nft"), log.rindex("install-files"))
+        self.assertLess(log.index("/dev/tcp/"), log.rindex("install-files"))
+
+    def test_soon_after_a_down(self):
+        self.set_world(instances=[{"id": "i-old", "state": "terminated"}])
+        self.assertEqual(self.up(), 0, self.output)
+
+    def test_home_ip_override(self):
+        self.assertEqual(self.up(HOME_IP="9.9.9.9"), 0, self.output)
+        self.assertIn("home_ip=9.9.9.9", self.log())
+        self.assertNotIn("checkip", self.log())
+
+    def test_a_relayed_path_is_a_warning(self):
+        self.set_world(direct=False)
+        self.assertEqual(self.up(), 0, self.output)
+        self.assertRegex(self.output, "(?i)warning.*relay")
+
+
+class UpRefuses(Up):
+    def test_leftovers(self):
+        self.finished_server()
+        self.assert_fails_before_apply()
+        self.assertIn("./down", self.output)
+
+    def test_bad_config(self):
+        (self.dir / "config.toml").write_text("[ingest]\n")
+        self.assert_fails_before_apply()
+
+    def test_1password(self):
+        self.set_world(op_fails=True)
+        self.assert_fails_before_apply()
+
+    def test_aws(self):
+        self.set_world(aws_fails=True)
+        self.assert_fails_before_apply()
+
+    def test_home_address(self):
+        for address in ("192.168.1.1", "", "<html>"):
+            with self.subTest(address=address):
+                self.set_world(home_ip=address)
+                self.assert_fails_before_apply()
+
+
+class UpFailsTheStreamTest(Up):
+    def test_apply_fails(self):
+        self.set_world(apply_fails=True)
+        self.assert_left_for_inspection(self.up())
+
+    def test_never_ready(self):
+        self.set_world(ready=False)
+        self.assert_left_for_inspection(self.up())
+        self.assertIn("Session Manager", self.output)
+        self.assertIn("/var/log/cloud-init-output.log", self.output)
+
+    def test_bad_stream(self):
+        good = WORLD["stream"]
+        for bad in ({"video_kbps": 5000.0}, {"dropped_frames": 1}, {"state": "idle"}):
+            with self.subTest(bad=bad):
+                self.set_world(**json.loads(json.dumps(WORLD)) | {"stream": good | bad})
+                (self.dir / "terraform.tfstate").unlink(missing_ok=True)
+                self.assert_left_for_inspection(self.up())
+                self.assert_no_real_keys_sent()
+
+    def test_ffmpeg_fails(self):
+        self.set_world(ffmpeg_ok=False)
+        self.assert_left_for_inspection(self.up())
+        self.assert_no_real_keys_sent()
+
+    def test_enable_would_not_work(self):
+        self.set_world(enable_status=403)
+        self.assert_left_for_inspection(self.up())
+        self.assert_no_real_keys_sent()
+
+    def test_interrupted(self):
+        self.set_world(ready=False)
+        process = subprocess.Popen(
+            [self.dir / "up"],
+            env=self.env(READY_TIMEOUT="60"),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            # A test runner in the background has it ignored, which children inherit.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        )
+        deadline = time.monotonic() + 30
+        while "rtmp-router-ready" not in self.log() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGINT)
+        output, _ = process.communicate(timeout=30)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn(self.WARNING, output)
+        # And a plain down then works.
+        self.assertEqual(self.run_script("down"), 0, self.output)
+
+
+class UpFailsTheLockdown(Up):
+    def test_a_second_inbound_rule(self):
+        rule = {"IsEgress": False, "IpProtocol": "tcp", "FromPort": 22, "ToPort": 22}
+        self.set_world(extra_rules=[rule | {"CidrIpv6": "::/0"}])
+        self.assert_destroyed()
+
+    def test_a_rule_for_another_address(self):
+        self.set_world(rule_change={"CidrIpv4": "0.0.0.0/0"})
+        self.assert_destroyed()
+
+    def test_a_port_answers(self):
+        self.set_world(silent=False)
+        self.assert_destroyed()
+        self.assertIn("port 22: refused", self.output)
+
+    def test_no_host_firewall(self):
+        self.set_world(nft="policy accept;")
+        self.assert_destroyed()
+
+    def test_the_server_reaches_home(self):
+        self.set_world(reach_home="connected")
+        self.assert_destroyed()
+
+    def test_a_check_which_cannot_run_is_not_a_pass(self):
+        for text in ("/dev/tcp/", "nft"):
+            with self.subTest(text=text):
+                self.set_world(**json.loads(json.dumps(WORLD)) | {"ssh_fails": [text]})
+                (self.dir / "terraform.tfstate").unlink(missing_ok=True)
+                self.assert_destroyed()
+
+
+class UpFailsAtTheEnd(Up):
+    def test_an_enabled_destination_stops_the_router(self):
+        self.set_world(real_state="idle")
+        self.assert_left_for_inspection(self.up())
+        self.assertRegex(self.log(), "compose.* stop")
+        self.assertIsNone(self.world()["ingest"])
 
 
 if __name__ == "__main__":

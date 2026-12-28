@@ -42,6 +42,7 @@ jobs:
           terraform validate
           terraform test
           python3 -m unittest discover -s tests
+          shellcheck up down push lib.sh server/setup server/ready-check server/idle-shutdown
 
   test:
     name: test
