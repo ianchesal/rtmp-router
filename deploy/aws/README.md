@@ -19,7 +19,8 @@ runs Windows. The design and its reasons are in the
 4. After the show, stop OBS and run `./down`.
 
 To fix a stream key or add a destination during a show, change `config.toml`, `keys` or 1Password, then run `./push`.
-Destinations which didn't change keep streaming.
+Destinations which didn't change keep streaming. One on a port other than 443 or 1935 needs `extra_tcp_ports` in
+`terraform.tfvars`, and a new server: `./down`, then `./up`.
 
 If the router or the server restarts, every real destination is disabled again until you click Enable.
 

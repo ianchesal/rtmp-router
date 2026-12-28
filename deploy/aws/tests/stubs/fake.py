@@ -55,6 +55,11 @@ def terraform():
         return ""
     if ARGS[:2] == ["state", "list"]:
         return "\n".join(world["state"])
+    if ARGS[0] == "console":
+        assert sys.stdin.read().strip() == "jsonencode(local.tcp_ports)"
+        return json.dumps(json.dumps(world["tcp_ports"]))
+    if ARGS[0] == "output" and ARGS[-1] == "tcp_ports":
+        return json.dumps(world["tcp_ports"])
     if ARGS[0] == "output":
         return {"instance_id": "i-new", "public_ip": "198.51.100.7", "shutdown_after_hours": "12"}[ARGS[-1]]
     if ARGS[0] == "apply":
@@ -93,8 +98,13 @@ def tailscale():
         return "" if world["ready"] else fail()
     if "--rollback" in remote:
         world["installed"].append("rollback")
+    elif "--accept" in remote:
+        world["installed"].append("accept")
     elif "install-files" in remote:
         world["installed"].append(json.loads(sys.stdin.read()))
+        if world["drops_after_install"]:
+            save()
+            fail(255, "connection lost")
     elif "compose" in remote and " up " in remote:
         STREAMING.unlink(missing_ok=True)
         config = tomllib.loads(world["installed"][-1]["config.toml"])

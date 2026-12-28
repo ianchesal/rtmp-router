@@ -31,6 +31,8 @@ WORLD = {
     "home_ip": "8.8.8.8",
     "ready": True,
     "ssh_fails": [],
+    "drops_after_install": False,
+    "tcp_ports": [443, 1935],
     "installed": [],
     "ingest": None,
     "destinations": [],
@@ -85,6 +87,13 @@ class ScriptTest(unittest.TestCase):
         (self.dir / "terraform.tfstate").write_text("{}")
         if marker:
             (self.dir / ".up-complete").write_text(marker + "\n")
+
+    def custom_destination(self, port):
+        with (self.dir / "config.toml").open("a") as config:
+            config.write(
+                f'[[destination]]\nname = "Mine"\npreset = "custom"\nenabled = false\n'
+                f'url = "rtmp://live.example.com:{port}/app"\nkey_file = "/etc/rtmp-router/soop.key"\n'
+            )
 
     def env(self, **env):
         path = f"{self.bin}:{os.environ['PATH']}"
@@ -197,7 +206,8 @@ class Push(ScriptTest):
     def test_sends_the_files_and_reloads(self):
         self.finished_server(ingest="live")
         self.assertEqual(self.run_script("push"), 0, self.output)
-        (files,) = self.world()["installed"]
+        files, accepted = self.world()["installed"]
+        self.assertEqual(accepted, "accept")
         self.assertEqual(files["soop.key"], "SECRET-op://VAULT/ITEM/FIELD")
         self.assertIn("SOOP", self.output)
         self.assertNotIn("compose", self.log())
@@ -222,6 +232,28 @@ class Push(ScriptTest):
         self.assertEqual(self.run_script("push"), 1)
         self.assertEqual(self.world()["installed"][-1], "rollback")
         self.assertIn("unknown server", self.output)
+
+    def test_a_connection_lost_while_sending_is_rolled_back(self):
+        self.finished_server()
+        self.set_world(drops_after_install=True)
+        self.assertEqual(self.run_script("push"), 1)
+        self.assertEqual(self.world()["installed"][-1], "rollback")
+        self.assertNotIn("reload", self.log())
+
+    def test_says_so_when_it_cannot_roll_back(self):
+        self.finished_server()
+        self.set_world(ssh_fails=["install-files"])
+        self.assertEqual(self.run_script("push"), 1)
+        self.assertRegex(self.output, r"\./push again")
+
+    def test_a_port_which_the_server_cannot_reach_sends_nothing(self):
+        self.finished_server()
+        self.custom_destination(1936)
+        self.assertEqual(self.run_script("push"), 1)
+        self.assertEqual(self.world()["installed"], [])
+        self.assertIn("1936", self.output)
+        self.set_world(tcp_ports=[443, 1935, 1936])
+        self.assertEqual(self.run_script("push"), 0, self.output)
 
     def test_no_answer_is_rolled_back(self):
         self.finished_server(ingest=None)
@@ -277,7 +309,8 @@ class UpSucceeds(Up):
         self.assertIn("8.8.8.8", self.output)
         self.assertNotIn(self.WARNING, self.output)
 
-        test, real = self.world()["installed"]
+        test, real, accepted = self.world()["installed"]
+        self.assertEqual(accepted, "accept")
         self.assertNotIn("soop.key", test)
         self.assertEqual(real["soop.key"], "SECRET-op://VAULT/ITEM/FIELD")
         log = self.log()
@@ -310,6 +343,11 @@ class UpRefuses(Up):
     def test_bad_config(self):
         (self.dir / "config.toml").write_text("[ingest]\n")
         self.assert_fails_before_apply()
+
+    def test_a_closed_port(self):
+        self.custom_destination(1936)
+        self.assert_fails_before_apply()
+        self.assertIn("extra_tcp_ports", self.output)
 
     def test_1password(self):
         self.set_world(op_fails=True)
@@ -357,6 +395,12 @@ class UpFailsTheStreamTest(Up):
         self.assert_no_real_keys_sent()
 
     def test_interrupted(self):
+        self.interrupted_by(signal.SIGINT)
+
+    def test_terminal_closed(self):
+        self.interrupted_by(signal.SIGHUP)
+
+    def interrupted_by(self, signum):
         self.set_world(ready=False)
         process = subprocess.Popen(
             [self.dir / "up"],
@@ -371,7 +415,7 @@ class UpFailsTheStreamTest(Up):
         deadline = time.monotonic() + 30
         while "rtmp-router-ready" not in self.log() and time.monotonic() < deadline:
             time.sleep(0.05)
-        os.killpg(process.pid, signal.SIGINT)
+        os.killpg(process.pid, signum)
         output, _ = process.communicate(timeout=30)
         self.assertNotEqual(process.returncode, 0)
         self.assertIn(self.WARNING, output)

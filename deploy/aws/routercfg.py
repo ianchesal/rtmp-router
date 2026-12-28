@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Checks config.toml, and bundles it with the stream keys for the server.
 
-    routercfg.py check              check config.toml and keys, in this folder
-    routercfg.py bundle             print the files for the server as JSON
-    routercfg.py test-bundle        the same for up's test, with $TEST_INGEST_KEY
-    routercfg.py read-secret NAME   print the secret which keys names NAME
-    routercfg.py check-ip ADDRESS   fail unless it is a public IPv4 address
+    routercfg.py check                check config.toml and keys, in this folder
+    routercfg.py check-ports PORT...  check that destinations use only these ports
+    routercfg.py bundle               print the files for the server as JSON
+    routercfg.py test-bundle          the same for up's test, with $TEST_INGEST_KEY
+    routercfg.py read-secret NAME     print the secret which keys names NAME
+    routercfg.py check-ip ADDRESS     fail unless it is a public IPv4 address
 
 Stream keys only ever go to stdout, which must be a pipe.
 """
@@ -18,10 +19,12 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MOUNT = "/etc/rtmp-router/"
 # In `keys` for the scripts themselves, and never sent to the server.
 RESERVED = {"TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"}
+PRESETS = {"soop", "twitch", "youtube", "null", "custom"}
 LISTEN = {"ingest": "0.0.0.0:1935", "api": "0.0.0.0:8080"}
 
 TEST_CONFIG = f"""\
@@ -82,6 +85,38 @@ def keyed_tables(config):
             yield f"destination {destination.get('name')!r}", destination
 
 
+def check_preset(where, destination):
+    """The likeliest mistakes, as the router itself only sees the config at the end of `up`."""
+    preset = destination.get("preset")
+    if preset not in PRESETS:
+        return [f"{where}: preset must be one of {', '.join(sorted(PRESETS))}"]
+    if preset == "custom" and "url" not in destination:
+        return [f"{where}: preset custom needs a url"]
+    if preset == "twitch" and not destination.keys() & {"server", "url"}:
+        return [f'{where}: preset twitch needs a server, such as "us-east-n-virginia"']
+    return []
+
+
+def check_ports(config, allowed):
+    """Problems with destinations which the server's firewall would block."""
+    problems = []
+    for where, destination in keyed_tables(config):
+        if "url" not in destination:
+            continue  # the presets' own servers use 443 and 1935
+        try:
+            url = urlsplit(destination["url"])
+            port = url.port or (443 if url.scheme == "rtmps" else 1935)
+        except ValueError:
+            problems.append(f"{where}: the url has a bad port")
+            continue
+        if port not in allowed:
+            problems.append(
+                f"{where}: the server can't connect to port {port}. Add it to extra_tcp_ports in "
+                "terraform.tfvars. A server which is already up needs ./down and ./up for that"
+            )
+    return problems
+
+
 def check(config, keys):
     """Every problem found."""
     problems = []
@@ -90,7 +125,10 @@ def check(config, keys):
             problems.append(f'[{section}]: listen must be "{address}", as compose.yaml relies on it')
     for where, table in keyed_tables(config):
         problems += check_key(where, table, keys)
-        if where != "[ingest]" and table.get("enabled") is not False:
+        if where == "[ingest]":
+            continue
+        problems += check_preset(where, table)
+        if table.get("enabled") is not False:
             problems.append(f"{where}: needs enabled = false, or it goes live with any stream")
     return problems
 
@@ -155,6 +193,10 @@ def main(args):
     match args:
         case ["check"]:
             load_config(config, load_keys(keys))
+        case ["check-ports", *ports] if ports:
+            problems = check_ports(load_config(config, load_keys(keys)), set(map(int, ports)))
+            if problems:
+                raise Problem("\n".join(problems))
         case ["bundle"]:
             print_secret(json.dumps(bundle(config, load_keys(keys), op_read)))
         case ["test-bundle"]:

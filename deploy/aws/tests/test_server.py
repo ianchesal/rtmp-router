@@ -76,6 +76,22 @@ class InstallFiles(ServerTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.contents(), old)
 
+    def test_rollback_goes_back_to_the_last_accepted_set(self):
+        good = {"config.toml": "good"}
+        self.install(good)
+        self.run_script("install-files", "--accept")
+        self.install({"config.toml": "bad"})
+        self.install({"config.toml": "worse"})
+        self.assertEqual(self.run_script("install-files", "--rollback").returncode, 0)
+        self.assertEqual(self.contents(), good)
+
+    def test_rollback_after_accept_changes_nothing(self):
+        self.install({"config.toml": "older"})
+        self.install({"config.toml": "good"})
+        self.assertEqual(self.run_script("install-files", "--accept").returncode, 0)
+        self.assertEqual(self.run_script("install-files", "--rollback").returncode, 1)
+        self.assertEqual(self.contents(), {"config.toml": "good"})
+
     def test_rollback_without_a_previous_set_fails(self):
         self.assertEqual(self.run_script("install-files", "--rollback").returncode, 1)
 

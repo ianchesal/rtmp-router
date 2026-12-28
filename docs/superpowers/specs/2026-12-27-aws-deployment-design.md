@@ -138,7 +138,8 @@ ingest key, is a `key_file`.
 
 **`push`** checks the config and keys (below), sends them, and reloads the router, so a wrong destination key can be fixed
 mid-show without interrupting the others. It reports changes to `[ingest]`, including its key, as needing a restart,
-and never restarts the router itself. If the router rejects the new config, `push` puts the old files back. `up` uses the same code to send the files.
+and never restarts the router itself. If the router rejects the new config, or the connection
+breaks off, `push` goes back to the last files that a router accepted. `up` uses the same code to send the files.
 
 **The config check** runs on the control machine and parses `config.toml` rather than searching its text. It requires:
 - an explicit `enabled = false` on every destination other than `null`, because leaving it out means enabled. This
@@ -146,6 +147,8 @@ and never restarts the router itself. If the router rejects the new config, `pus
   file.
 - `key_file`, never `key_env`, for `[ingest]` and every destination other than `null`
 - each `key_file` to be in the mounted folder, with a matching line in `keys`
+- a known preset, with a `server` for Twitch and a `url` for `custom`
+- every `url` to use a port which the server may connect to. Opening another one needs a new server.
 
 The AWS profile's policy covers only the EC2 and VPC actions Terraform needs, in us-east-1, for `t3.small`. Its
 only IAM permission is to give a server the emergency console's role. That role and the $20 monthly budget alert are

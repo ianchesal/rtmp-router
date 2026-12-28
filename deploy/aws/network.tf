@@ -50,9 +50,8 @@ resource "aws_vpc_security_group_ingress_rule" "tailscale" {
   cidr_ipv4         = "${var.home_ip}/32"
 }
 
-# 443: RTMPS, Tailscale, packages and the image. 1935: RTMP destinations.
 resource "aws_vpc_security_group_egress_rule" "tcp" {
-  for_each = toset([for port in concat([443, 1935], var.extra_tcp_ports) : tostring(port)])
+  for_each = toset([for port in local.tcp_ports : tostring(port)])
 
   security_group_id = aws_security_group.router.id
   description       = "Outbound TCP ${each.value}"

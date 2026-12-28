@@ -2,7 +2,8 @@
 """Replaces the router's config folder with the files in a JSON object on stdin.
 
     install-files             {"config.toml": "...", "soop.key": "..."}
-    install-files --rollback  puts the previous files back
+    install-files --accept    keeps them: the router has been seen to accept them
+    install-files --rollback  goes back to the last accepted files, if there are newer ones
 
 Prints file names, never contents: they include stream keys.
 """
@@ -10,6 +11,7 @@ Prints file names, never contents: they include stream keys.
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -41,6 +43,15 @@ def write(folder, files):
             path.unlink()
 
 
+def save_previous():
+    """All or nothing, as an incomplete set must not pass for an accepted one."""
+    files = read(CONFIG)
+    if files:
+        temporary = PREVIOUS.with_suffix(".new")
+        write(temporary, files)
+        temporary.rename(PREVIOUS)
+
+
 def parse(text):
     try:
         files = json.loads(text)
@@ -60,13 +71,20 @@ def main():
     if sys.argv[1:] == ["--rollback"]:
         files = read(PREVIOUS)
         if not files:
-            sys.exit("error: there are no previous files")
+            sys.exit("error: there is nothing to go back to")
+        write(CONFIG, files)
+        shutil.rmtree(PREVIOUS)
+    elif sys.argv[1:] == ["--accept"]:
+        shutil.rmtree(PREVIOUS, ignore_errors=True)
+        return
     elif sys.argv[1:]:
-        sys.exit("usage: install-files [--rollback]")
+        sys.exit("usage: install-files [--accept | --rollback]")
     else:
         files = parse(sys.stdin.read())
-        write(PREVIOUS, read(CONFIG))
-    write(CONFIG, files)
+        # If it exists, what is installed now was never accepted.
+        if not PREVIOUS.exists():
+            save_previous()
+        write(CONFIG, files)
     print("installed:", ", ".join(sorted(files)))
 
 

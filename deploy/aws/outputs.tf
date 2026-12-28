@@ -9,3 +9,7 @@ output "public_ip" {
 output "shutdown_after_hours" {
   value = var.shutdown_after_hours
 }
+
+output "tcp_ports" {
+  value = local.tcp_ports
+}

@@ -91,6 +91,46 @@ class Check(unittest.TestCase):
         problems = routercfg.check(self.config, KEYS | {name: "op://v/t/s"})
         self.assertEqual(len(problems), 1, problems)
 
+    def test_preset_mistakes(self):
+        for changes in ({"preset": "twich"}, {"preset": "twitch"}, {"preset": "custom"}):
+            with self.subTest(changes=changes):
+                self.config = copy.deepcopy(VALID)
+                self.config["destination"][1] |= changes
+                self.one_problem("SOOP")
+        for changes in (
+            {"preset": "twitch", "server": "us-east-ohio"},
+            {"preset": "twitch", "url": "rtmp://live.example.com/app"},
+            {"preset": "custom", "url": "rtmp://live.example.com/app"},
+        ):
+            with self.subTest(changes=changes):
+                self.config = copy.deepcopy(VALID)
+                self.config["destination"][1] |= changes
+                self.assertEqual(routercfg.check(self.config, KEYS), [])
+
+    def test_ports(self):
+        def problems(url, allowed=(443, 1935)):
+            self.config["destination"][1] |= {"preset": "custom", "url": url}
+            return routercfg.check_ports(self.config, set(allowed))
+
+        for url in (
+            "rtmp://h/app",
+            "rtmps://h/app",
+            "rtmp://h:1935/app?pass={key}",
+            "rtmps://h:443/app",
+        ):
+            self.assertEqual(problems(url), [], url)
+        self.assertEqual(problems("rtmp://h:1936/app", (443, 1935, 1936)), [])
+        for url, port in (("rtmp://h:1936/app", "1936"), ("rtmps://h/app", "443")):
+            (problem,) = problems(url, (1935,))
+            self.assertIn("SOOP", problem)
+            self.assertIn(port, problem)
+        self.assertEqual(len(problems("rtmp://h:notaport/app")), 1)
+
+    def test_presets_match_the_router(self):
+        source = (ROOT / "../../crates/rtmp-router/src/presets.rs").read_text()
+        for preset in routercfg.PRESETS - {"custom"}:
+            self.assertIn(f'"{preset}"', source)
+
     def test_listen(self):
         self.config["ingest"]["listen"] = "0.0.0.0:1936"
         self.one_problem("[ingest]", "0.0.0.0:1935")

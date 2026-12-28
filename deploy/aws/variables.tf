@@ -19,6 +19,11 @@ variable "extra_tcp_ports" {
   }
 }
 
+locals {
+  # 443: RTMPS, Tailscale, packages and the image. 1935: RTMP destinations.
+  tcp_ports = distinct(concat([443, 1935], var.extra_tcp_ports))
+}
+
 variable "emergency_console" {
   description = "Allow a shell from the AWS web console (Session Manager), for when Tailscale is down."
   type        = bool
