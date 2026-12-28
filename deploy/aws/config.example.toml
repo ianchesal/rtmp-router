@@ -1,0 +1,33 @@
+# Copy to config.toml, which git ignores, and list your own destinations.
+#
+# Compared with running at home, `up` and `push` insist on two things:
+# - enabled = false on every real destination. You go live with Enable on the status page.
+# - key_file for every key, with a line of the same name in the `keys` file.
+
+[ingest]
+key_file = "/etc/rtmp-router/ingest.key"
+# How long your channels stay up without OBS, for when the home connection drops.
+grace_ms = 30000
+
+[[destination]]
+name = "test"
+preset = "null"
+
+[[destination]]
+name = "SOOP"
+preset = "soop"
+key_file = "/etc/rtmp-router/soop.key"
+enabled = false
+
+[[destination]]
+name = "Twitch"
+preset = "twitch"
+server = "us-east-n-virginia"
+key_file = "/etc/rtmp-router/twitch.key"
+enabled = false
+
+[[destination]]
+name = "YouTube"
+preset = "youtube"
+key_file = "/etc/rtmp-router/youtube.key"
+enabled = false
