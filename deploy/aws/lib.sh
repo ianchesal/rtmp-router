@@ -46,12 +46,17 @@ running_instance() {
 
 # What is left of any server: in AWS under our tag, or in Terraform's state.
 leftovers() {
-  local tags state=
+  local tags volumes state=
   running_instance || return
   tags=$(aws ec2 describe-tags --output json --filters \
     Name=key,Values=Project Name=value,Values=rtmp-router) || return
-  jq -r '.Tags[] | select(.ResourceType != "instance") | "\(.ResourceType) \(.ResourceId)"' \
-    <<<"$tags" || return
+  # AWS goes on listing the tags of these after they are deleted. A rule can't
+  # outlive its security group, which is listed itself.
+  jq -r '.Tags[] | select(.ResourceType | IN("instance", "volume", "security-group-rule") | not)
+    | "\(.ResourceType) \(.ResourceId)"' <<<"$tags" || return
+  volumes=$(aws ec2 describe-volumes --output json --filters \
+    Name=tag:Project,Values=rtmp-router Name=status,Values=creating,available,in-use,error) || return
+  jq -r '.Volumes[] | "volume \(.VolumeId)"' <<<"$volumes" || return
   if [[ -f terraform.tfstate ]]; then
     state=$(terraform state list) || return
   fi

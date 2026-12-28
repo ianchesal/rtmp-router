@@ -44,6 +44,11 @@ def aws():
         # AWS goes on listing terminated instances for about an hour.
         tags = [{"ResourceId": i["id"], "ResourceType": "instance"} for i in world["instances"]]
         return json.dumps({"Tags": tags + world["tagged"]})
+    if "describe-volumes" in ARGS:
+        assert "Name=tag:Project,Values=rtmp-router" in TEXT
+        states = re.search(r"Name=status,Values=(\S+)", TEXT)[1].split(",")
+        volumes = [{"VolumeId": v["id"]} for v in world["volumes"] if v["state"] in states]
+        return json.dumps({"Volumes": volumes})
     if "describe-security-group-rules" in ARGS:
         return json.dumps({"SecurityGroupRules": world["rules"]})
     fail(message=f"unexpected: aws {TEXT}")

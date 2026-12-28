@@ -227,11 +227,11 @@ and says to run `down`.
 
 - [ ] A scan of all TCP ports and the common UDP ports, from outside the home network (a phone hotspot, for
       example), gets no reply.
-- [ ] Tailscale connects directly from the OBS machine.
+- [x] Tailscale connects directly from the OBS machine.
 - [ ] The emergency console works with Tailscale stopped, and its role can do nothing else.
 - [ ] `tailscale serve` carries a stream for a full show's length (4 hours) without drops.
 - [ ] The server rejoins the tailnet, with the same name, after a reboot.
-- [ ] Each service accepts a stream from an AWS address.
+- [ ] Each service accepts a stream from an AWS address. (SOOP and a custom RTMP server do. Twitch and YouTube are untested.)
 - [ ] Each service tolerates a 30-second gap.
 - [ ] The self-shutdown works, using a shortened timer.
 - [ ] The $0.09 per GB rate is right for us-east-1.

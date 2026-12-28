@@ -5,6 +5,11 @@ mock_provider "tailscale" {}
 
 variables {
   home_ip = "203.0.113.10"
+
+  # The defaults, as terraform would otherwise take these from your terraform.tfvars.
+  extra_tcp_ports      = []
+  emergency_console    = true
+  shutdown_after_hours = 12
 }
 
 run "ingress" {

@@ -19,6 +19,7 @@ HELPERS = ["tailnet.py", "netcheck.py"]
 
 WORLD = {
     "instances": [],
+    "volumes": [],
     "tagged": [],
     "state": [],
     "orphans": [],
@@ -132,6 +133,24 @@ class Leftovers(ScriptTest):
         self.finished_server()
         self.assertIn("i-1", self.lib("leftovers").stdout)
         self.assertIn("vpc-1", self.lib("leftovers").stdout)
+
+    def test_tags_of_deleted_resources_are_not_ones(self):
+        # AWS listed exactly these right after a real `down`, though all were gone.
+        self.set_world(
+            instances=[{"id": "i-old", "state": "terminated"}],
+            tagged=[
+                {"ResourceId": "vol-old", "ResourceType": "volume"},
+                {"ResourceId": "sgr-old", "ResourceType": "security-group-rule"},
+            ],
+        )
+        result = self.lib("leftovers")
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+
+    def test_reports_a_volume_unless_it_is_being_deleted(self):
+        self.set_world(
+            volumes=[{"id": "vol-1", "state": "available"}, {"id": "vol-2", "state": "deleting"}]
+        )
+        self.assertEqual(self.lib("leftovers").stdout, "volume vol-1\n")
 
     def test_reports_what_only_terraform_knows(self):
         self.set_world(state=["data.aws_ami.ubuntu", "tailscale_tailnet_key.join"])
