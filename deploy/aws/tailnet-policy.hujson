@@ -1,0 +1,51 @@
+// The whole tailnet policy. Replace you@example.com with your Tailscale login,
+// then paste it over the default one, which lets every device reach every other.
+//
+// Whatever isn't allowed here is blocked. In particular nothing has the server
+// as its source, so the server can't open connections to your devices.
+{
+  "tagOwners": {
+    "tag:rtmp-router": ["autogroup:admin"],
+  },
+
+  "grants": [
+    {
+      "src": ["autogroup:member"],
+      "dst": ["tag:rtmp-router"],
+      // SSH, the stream from OBS, and the status page.
+      "ip": ["tcp:22", "tcp:1935", "tcp:8088"],
+    },
+  ],
+
+  "ssh": [
+    {
+      // Not "check", which can ask for a browser login while a script runs.
+      "action": "accept",
+      "src":    ["autogroup:member"],
+      "dst":    ["tag:rtmp-router"],
+      "users":  ["ubuntu"],
+    },
+  ],
+
+  // Tailscale refuses to save a policy which breaks these.
+  "tests": [
+    {
+      "src":    "you@example.com",
+      "accept": ["tag:rtmp-router:22", "tag:rtmp-router:1935", "tag:rtmp-router:8088"],
+      "deny":   ["tag:rtmp-router:443"],
+    },
+    {
+      "src":  "tag:rtmp-router",
+      "deny": ["you@example.com:22", "you@example.com:443", "you@example.com:1935"],
+    },
+  ],
+
+  "sshTests": [
+    {
+      "src":    "you@example.com",
+      "dst":    ["tag:rtmp-router"],
+      "accept": ["ubuntu"],
+      "deny":   ["root"],
+    },
+  ],
+}

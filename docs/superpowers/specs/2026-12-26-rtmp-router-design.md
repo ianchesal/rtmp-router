@@ -28,12 +28,14 @@ destination lets you test the OBS-to-router side without streaming to a live ser
   supported.
 - More than one ingest route at a time. The internals are keyed by route, so adding this later is cheap.
 - SRT, WHIP, HLS or any protocol other than RTMP/RTMPS.
-- RTMPS ingest. Ingest stays on the LAN.
-- API authentication. The API is LAN-only.
-- Cloud deployment. The design was considered and dropped. Only local deployment is in scope.
+- RTMPS ingest. Ingest stays on a LAN or a private network.
+- API authentication. The API is only for a LAN or a private network.
 - Persisting runtime toggles across restarts.
 
 ## Deployment shape
+
+This is the local deployment. The router can also run on an AWS server for the length of a show, reachable only over a
+private network: see `2026-12-27-aws-deployment-design.md`.
 
 ```
  OBS (LAN machine)                tranquility (Docker)                      upstreams

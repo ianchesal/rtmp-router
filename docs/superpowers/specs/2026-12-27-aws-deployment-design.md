@@ -1,7 +1,7 @@
 # AWS per-show deployment design
 
 **Date:** 2026-12-27
-**Status:** approved; not yet implemented
+**Status:** implemented; the checks by hand under Testing are still to be done
 
 ## Purpose
 
